@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#142e2a">
+  <meta name="description" content="Play Farkle online with friends. Create a room, choose your colours, and roll.">
+  <title>Farkle • Play together</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="Farkle home"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span>farkle<span class="brand-dot">.</span></span></a>
+    <div class="top-actions">
+      <button class="quiet" id="rules-button" type="button">Rules</button>
+      <button class="quiet" id="appearance-button" type="button"><span class="palette-icon" aria-hidden="true">◉</span> Appearance</button>
+    </div>
+  </header>
+  <main>
+    <section id="home" class="home-layout">
+      <div class="hero">
+        <span class="eyebrow">The six-dice game</span>
+        <h1>Roll your luck.<br><em>Bank your points.</em></h1>
+        <p>Play Farkle with your friends, wherever they are. Take the risk, build your score and know when to stop.</p>
+        <div class="hero-dice" aria-hidden="true" id="hero-dice"></div>
+        <div class="hero-meta"><span>2–12 players online</span><span>Custom house rules</span></div>
+      </div>
+      <div class="panel join-card">
+        <h2>Let's play</h2>
+        <p class="muted">Pick a name and create a room, or enter your friend's room code.</p>
+        <form id="join-form">
+          <label for="player-name">Your name</label>
+          <input id="player-name" maxlength="24" autocomplete="nickname" placeholder="e.g. Lucky roller" required>
+          <label for="room-code">Room code <span class="optional">(optional to create)</span></label>
+          <input id="room-code" maxlength="16" autocapitalize="characters" spellcheck="false" placeholder="e.g. DICE42">
+          <button type="submit" class="primary" id="join-button">Join room <span aria-hidden="true">→</span></button>
+          <button type="button" class="secondary" id="create-button">Create a room</button>
+          <button type="button" class="quiet practice-button" id="practice-button">Try offline practice</button>
+        </form>
+        <div class="setup-note" id="setup-note" hidden>Online multiplayer isn't connected yet. Set up Firebase using the included README. Offline practice works now.</div>
+      </div>
+    </section>
+    <section id="room" hidden>
+      <div class="room-top">
+        <div><p class="eyebrow" id="room-kicker">Online room</p><h1 id="room-title">Room</h1></div>
+        <div class="room-actions">
+          <span id="connection" class="connection"><i></i> Connected</span>
+          <button class="secondary compact" id="invite-button">Copy invite link</button>
+          <button class="quiet" id="leave-button">Leave</button>
+        </div>
+      </div>
+      <div id="room-content"></div>
+    </section>
+    <div id="message" class="toast" role="status" aria-live="polite" hidden></div>
+  </main>
+  <footer><span>Farkle<span class="brand-dot">.</span> A game of chance and choice.</span><span>Play with friends • No downloads</span></footer>
+  <dialog id="appearance-dialog">
+    <div class="dialog-head"><div><h2>Appearance</h2><p class="muted">Your colours only. Saved on this device.</p></div><button type="button" class="close" data-close="appearance-dialog" aria-label="Close">×</button></div>
+    <div class="colour-row"><div><label for="background-colour">Background colour</label><small id="background-value"></small></div><input type="color" id="background-colour" value="#142e2a"></div>
+    <div class="colour-row"><div><label for="dice-colour">Dice colour</label><small id="dice-value"></small></div><input type="color" id="dice-colour" value="#f7eedc"></div>
+    <div class="colour-row"><div><label for="highlight-colour">Highlight border colour</label><small id="highlight-value"></small></div><input type="color" id="highlight-colour" value="#adf07e"></div>
+    <div class="preview-strip" id="colour-preview"></div>
+    <button class="secondary" id="reset-colours">Reset colours</button>
+  </dialog>
+  <dialog id="settings-dialog">
+    <div class="dialog-head"><div><h2>House rules</h2><p class="muted">These settings apply to everyone in the room.</p></div><button class="close" data-close="settings-dialog" type="button" aria-label="Close">×</button></div>
+    <form id="settings-form">
+      <div class="field-grid">
+        <div><label for="target">Winning points</label><input id="target" name="target" type="number" min="1" max="10000000" step="1" required></div>
+        <div><label for="tripleOne">Three ones</label><input id="tripleOne" name="tripleOne" type="number" min="1" max="100000" required></div>
+        <div><label for="entry">First bank minimum</label><input id="entry" name="entry" type="number" min="0" max="10000000" required></div>
+        <div><label for="minimum">Every bank minimum</label><input id="minimum" name="minimum" type="number" min="0" max="10000000" required></div>
+      </div>
+      <label for="ending">When the target is reached</label>
+      <select id="ending" name="ending"><option value="round">Finish the current round</option><option value="all">Everyone else gets one last turn</option><option value="instant">Win immediately</option></select>
+      <label class="toggle"><div><strong>Cumulative scoring</strong><small>Recalculate saved dice within each six-dice hand.</small></div><input type="checkbox" name="cumulative"></label>
+      <label class="toggle"><div><strong>Build on the previous bank</strong><small>Risk their turn points by rolling their remaining dice.</small></div><input type="checkbox" name="steal"></label>
+      <label class="toggle"><div><strong>Individual pairs</strong><small>Set points for each matching pair. 0 disables that pair.</small></div><input type="checkbox" name="pairs" id="pairs-toggle"></label>
+      <div id="pairs-grid" class="field-grid pair-grid"></div>
+      <p class="fineprint">Overlapping combinations use the highest valid score without reusing dice. Three distinct pairs still score 1,500 by default.</p>
+      <button type="submit" class="primary">Save house rules</button>
+    </form>
+  </dialog>
+  <dialog id="rules-dialog">
+    <div class="dialog-head"><div><h2>How to play</h2><p class="muted">Push your luck, or bank what you've earned.</p></div><button class="close" data-close="rules-dialog" aria-label="Close">×</button></div>
+    <ol class="instructions"><li>Roll the available dice. Highlighted dice belong to at least one valid scoring combination.</li><li>Select a complete scoring combination, then save it. Roll the remaining dice to continue, or bank your turn points.</li><li>If none of your dice score, you Farkle and lose all unbanked points for this turn.</li><li>When all six dice are saved, you can roll six fresh dice. This is called hot dice.</li><li>Reach the target score; the room's final-round rule determines when the game ends.</li></ol>
+    <div id="rules-table"></div>
+  </dialog>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

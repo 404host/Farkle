@@ -1,0 +1,242 @@
+// Pure, deterministic Farkle rules. No Firebase or DOM dependencies.
+export const DEFAULT_SETTINGS = Object.freeze({
+  target: 10000, entry: 500, minimum: 0, tripleOne: 300,
+  ending: 'round', cumulative: false, steal: false, pairs: false,
+  pairValues: [0, 0, 0, 0, 0, 0],
+});
+export const list = value => Array.isArray(value) ? value.filter(v => v != null) : Object.values(value || {});
+const integer = (v, min, max, fallback) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : fallback;
+export function normalizeSettings(s = {}) {
+  const values = s.pairValues || [];
+  return {
+    target: integer(s.target, 1, 10000000, 10000),
+    entry: integer(s.entry, 0, 10000000, 500),
+    minimum: integer(s.minimum, 0, 10000000, 0),
+    tripleOne: integer(s.tripleOne, 1, 100000, 300),
+    ending: ['round','all','instant'].includes(s.ending) ? s.ending : 'round',
+    cumulative: s.cumulative === true, steal: s.steal === true,
+    pairs: s.pairs === true,
+    pairValues: Array.from({length:6}, (_, i) => integer(values[i], 0, 100000, 0))
+  };
+}
+export function secureRoll(count) {
+  const dice = [];
+  while (dice.length < count) {
+    const byte = crypto.getRandomValues(new Uint8Array(1))[0];
+    if (byte < 252) dice.push(byte % 6 + 1);
+  }
+  return dice;
+}
+const countDice = dice => {
+  const counts = [0,0,0,0,0,0];
+  for (const d of dice) {
+    if (!Number.isInteger(d) || d < 1 || d > 6) return null;
+    counts[d-1]++;
+  }
+  return counts;
+};
+// Return the maximum legal partition that consumes every selected die.
+// A null score is different from zero: it means at least one die cannot score.
+export function scoreDice(dice, raw = DEFAULT_SETTINGS) {
+  if (!Array.isArray(dice) || !dice.length || dice.length > 6) return null;
+  const counts = countDice(dice);
+  if (!counts) return null;
+  const s = normalizeSettings(raw);
+  const memo = new Map();
+  function best(c) {
+    const key = c.join('');
+    if (memo.has(key)) return memo.get(key);
+    const total = c.reduce((a,b)=>a+b,0);
+    if (!total) return 0;
+    let high = -Infinity;
+    if (total===6) {
+      if (c.every(n=>n===1)) high=1500;
+      if (c.filter(n=>n===2).length===3) high=Math.max(high,1500);
+      if (c.includes(4) && c.includes(2)) high=Math.max(high,1500);
+      if (c.filter(n=>n===3).length===2) high=Math.max(high,2500);
+    }
+    const i=c.findIndex(n=>n>0);
+    const options=[];
+    if (i===0) options.push([1,100]);
+    if (i===4) options.push([1,50]);
+    if (s.pairs && s.pairValues[i]>0) options.push([2,s.pairValues[i]]);
+    options.push([3,i===0?s.tripleOne:(i+1)*100],[4,1000],[5,2000],[6,3000]);
+    for (const [n, points] of options) {
+      if (c[i]<n) continue;
+      const rest=c.slice(); rest[i]-=n;
+      const tail=best(rest);
+      if (tail!==null) high=Math.max(high,points+tail);
+    }
+    const result=Number.isFinite(high)?high:null;
+    memo.set(key,result); return result;
+  }
+  return best(counts);
+}
+export function highlightIndices(dice, settings) {
+  const found = new Set();
+  for(let mask=1; mask<(1<<dice.length);mask++) {
+    const subset=dice.filter((_,i)=>mask&(1<<i));
+    if(scoreDice(subset,settings)!==null)
+      dice.forEach((_,i)=>{if(mask&(1<<i))found.add(i);});
+  }
+  return [...found].sort((a,b)=>a-b);
+}
+export function newRoom(settings=DEFAULT_SETTINGS) {
+  return {phase:'lobby', rev:0, settings:normalizeSettings(settings), round:1, turnNo:0, notice:'Waiting for players.', players:[], banned:{}, receipts:{}};
+}
+export function turn() {
+  return {stage:'ready',dice:[],remaining:6,saved:[],cycle:[],locked:0,points:0,hot:false,stolen:0};
+}
+export const currentPlayer = state => list(state.players).find(p=>p.uid===state.current);
+export const bankMinimum = (state,player=currentPlayer(state)) =>
+  Math.max(state.settings.minimum,player?.entered?0:state.settings.entry);
+export function selectionScore(state, indices) {
+  const t=state.turn, dice=list(t?.dice);
+  if(!t || t.stage!=='rolled' || !Array.isArray(indices) || !indices.length ||
+     new Set(indices).size!==indices.length || indices.some(i=>!Number.isInteger(i)||i<0||i>=dice.length))return null;
+  const selected=indices.map(i=>dice[i]), points=scoreDice(selected,state.settings);
+  if(points===null)return null;
+  const cumulative=state.settings.cumulative;
+  const cycle=[...list(t.cycle),...selected];
+  const next=cumulative ? t.locked+scoreDice(cycle,state.settings) : t.points+points;
+  return {points:next-t.points,total:next,selected};
+}
+function requireThat(condition,message) {if(!condition)throw new Error(message);}
+function record(s,player,points,kind) {
+  s.history=[{player:player.name,uid:player.uid,points,kind,round:s.round},...list(s.history)].slice(0,40);
+}
+function finish(s) {
+  s.phase='finished';
+  const active=s.players.filter(p=>!p.removed);
+  const high=Math.max(...active.map(p=>p.score),0);
+  s.winners=active.filter(p=>p.score===high).map(p=>p.uid);
+  s.notice=active.length===0?'Game ended.':active.filter(p=>p.score===high).map(p=>p.name).join(' & ')+' win'+(s.winners.length===1?'s':'')+' with '+high.toLocaleString('en-US')+' points!';
+  s.finalRemaining=[]; s.turn=turn(); return s;
+}
+function advance(s,player,banked) {
+  const players=s.players, active=players.filter(p=>!p.removed), i=players.findIndex(p=>p.uid===player.uid);
+  if(active.length<=1 && players.length>1) return finish(s);
+  if(s.finalTriggered) {
+    s.finalRemaining=list(s.finalRemaining).filter(uid=>uid!==player.uid&&active.some(p=>p.uid===uid));
+  } else if(banked && player.score>=s.settings.target) {
+    s.finalTriggered=true;
+    if(s.settings.ending==='instant')return finish(s);
+    const after=players.slice(i+1).filter(p=>!p.removed);
+    const before=players.slice(0,i).filter(p=>!p.removed);
+    s.finalRemaining=(s.settings.ending==='all'?[...after,...before]:after).map(p=>p.uid);
+  }
+  if(s.finalTriggered&&!list(s.finalRemaining).length)return finish(s);
+  let next;
+  if(s.finalTriggered) next=list(s.finalRemaining)[0];
+  else {
+    for(let n=1;n<=players.length;n++){
+      const p=players[(i+n)%players.length];if(!p.removed){next=p.uid;break;}
+    }
+  }
+  if(players.findIndex(p=>p.uid===next)<=i)s.round++;
+  s.current=next;s.turnNo++;s.turn=turn();
+  return s;
+}
+function save(s,indices) {
+  const scoring=selectionScore(s,indices);
+  requireThat(scoring!==null,'Select a complete scoring combination.');
+  const t=s.turn;
+  t.points=scoring.total;t.saved=[...list(t.saved),...scoring.selected];
+  t.cycle=[...list(t.cycle),...scoring.selected];
+  t.dice=list(t.dice).filter((_,i)=>!indices.includes(i));
+  t.remaining=t.dice.length;t.stage='ready';t.hot=t.remaining===0;
+  if(t.hot){t.remaining=6;t.locked=t.points;t.cycle=[];}
+  s.notice=t.hot?'Hot dice! Roll six fresh dice or bank.':scoring.points.toLocaleString('en-US')+' points secured for this turn.';
+}
+function throwDice(s,player,random) {
+  const t=s.turn;
+  requireThat(t.stage==='ready','Save scoring dice before rolling again.');
+  const dice=random(t.remaining);
+  requireThat(Array.isArray(dice)&&dice.length===t.remaining&&countDice(dice)!==null,'Invalid dice roll.');
+  t.dice=dice;t.hot=false;t.stage='rolled';
+  s.lastRoll={uid:player.uid,name:player.name,dice,farkle:false};
+  if(!highlightIndices(dice,s.settings).length){
+    s.lastRoll.farkle=true;
+    const lost=t.points; record(s,player,0,'Farkle');
+    s.previous={available:false};
+    s.notice=player.name+' Farkled'+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+'.';
+    return advance(s,player,false);
+  }
+  s.notice=player.name+' rolled '+dice.join(', ')+'.';
+  return s;
+}
+// A host calls this reducer for both its own actions and requests from other clients.
+// It is pure except for the injected roll function. Throws instead of applying illegal actions.
+export function applyAction(state, action, actor, context={}) {
+  const s=structuredClone(state);
+  s.settings=normalizeSettings(s.settings);s.players=list(s.players);s.banned=s.banned||{};s.receipts=s.receipts||{};
+  s.rev=Number(s.rev)||0;
+  const host=actor===context.host, type=action.type;
+  requireThat(action.rev===s.rev,'Game changed. Please try again.');
+  requireThat(!s.banned[actor], 'You were removed from the room.');
+  const hostOnly=['settings','start','restart','remove','skip','end','rematch','close'];
+  if(hostOnly.includes(type))requireThat(host,'Only the host can do that.');
+  if(type==='settings'){
+    requireThat(s.phase==='lobby','Rules cannot change once play begins.');
+    s.settings=normalizeSettings(action.settings);s.notice='Room rules updated.';
+  } else if(type==='start'){
+    requireThat(s.phase==='lobby','Game already started.');
+    const available=list(context.members).filter(p=>p.online!==false&&!s.banned[p.uid]);
+    requireThat(available.length>=(context.local?1:2)&&available.length<=12,'You need 2–12 connected players.');
+    s.players=available.map(p=>({uid:p.uid,name:p.name,score:0,entered:false,removed:false}));
+    s.phase='playing';s.round=1;s.turnNo=1;s.current=s.players[0].uid;s.turn=turn();
+    s.history=[];s.finalTriggered=false;s.finalRemaining=[];s.previous={available:false};s.winners=[];
+    s.notice=s.players[0].name+' starts the game.';
+  } else if(type==='restart'||type==='rematch'){
+    requireThat(s.phase!=='lobby','Already in the lobby.');
+    const fresh=newRoom(s.settings);fresh.rev=s.rev+1;fresh.banned=s.banned;fresh.receipts=s.receipts;
+    fresh.notice='Ready for another game.';return fresh;
+  } else if(type==='close'){
+    s.phase='closed';s.notice='The host closed this room.';
+  } else if(type==='remove'){
+    const target=String(action.target||'');
+    requireThat(target && target!==context.host && list(context.members).some(m=>m.uid===target),'Cannot remove that player.');
+    s.banned[target]=true;
+    const player=s.players.find(p=>p.uid===target);
+    if(s.phase==='playing'&&player&&!player.removed){
+      player.removed=true;s.notice=player.name+' was removed.';
+      if(s.current===target){s.previous={available:false};advance(s,player,false);}
+      else{
+        s.finalRemaining=list(s.finalRemaining).filter(id=>id!==target);
+        if(s.players.filter(p=>!p.removed).length<=1||(s.finalTriggered&&!s.finalRemaining.length))finish(s);
+      }
+    } else s.notice='Player removed.';
+  } else if(type==='end'){
+    requireThat(s.phase==='playing','No active game.');
+    finish(s);
+  } else {
+    requireThat(s.phase==='playing','The game is not active.');
+    const player=currentPlayer(s);
+    requireThat(player&&!player.removed,'No active player.');
+    if(type==='skip'){
+      record(s,player,0,'Skipped');s.previous={available:false};
+      s.notice=player.name+' was skipped.';advance(s,player,false);
+    }else{
+      requireThat(actor===s.current,'It is not your turn.');
+      const t=s.turn;
+      if(type==='roll'){
+        throwDice(s,player,context.roll||secureRoll);
+      }else if(type==='steal'){
+        requireThat(s.settings.steal&&t.stage==='ready'&&!t.points&&!list(t.saved).length&&s.previous?.available,'No roll available to build on.');
+        t.remaining=s.previous.remaining;t.points=s.previous.points;t.locked=t.points;t.stolen=t.points;
+        throwDice(s,player,context.roll||secureRoll);
+      }else if(type==='save'){
+        save(s,list(action.indices));
+      }else if(type==='bank'){
+        if(t.stage==='rolled')save(s,list(action.indices));
+        requireThat(t.stage==='ready'&&t.points>0&&t.points>=bankMinimum(s,player),'Not enough turn points to bank.');
+        player.score+=t.points;player.entered=true;
+        record(s,player,t.points,'Banked');
+        s.previous={available:t.remaining>0&&t.remaining<6,remaining:t.remaining,points:t.points};
+        s.notice=player.name+' banked '+t.points.toLocaleString('en-US')+' points.';
+        advance(s,player,true);
+      }else throw new Error('Unknown action.');
+    }
+  }
+  s.rev++;return s;
+}
