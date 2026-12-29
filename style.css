@@ -69,3 +69,58 @@ dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);bo
 @media(max-width:550px){.topbar{padding:15px 14px}.brand{font-size:26px}.brand-mark{width:26px;height:26px}.top-actions{gap:0}.top-actions button{padding:9px 8px}.hero{padding-top:10px}.hero h1{margin-top:8px}.hero p{font-size:1rem}.hero-meta{font-size:.77rem}.join-card,.panel{padding:17px;border-radius:16px}.game-board{padding:14px;gap:15px}.room-top{align-items:flex-start;flex-direction:column;gap:12px}.room-actions{justify-content:flex-start}.room-actions button{padding:8px 10px}.sidebar{grid-template-columns:1fr}.sidebar .panel:first-child{grid-column:auto}.dice-row{gap:7px}.die{width:clamp(38px,12vw,65px);padding:7px;max-width:calc((100% - 35px)/6)}.score-tray{padding:14px;gap:10px}.score-tray>div+div{padding-left:14px}.action-row{gap:6px}.action-row button{padding:10px 5px;font-size:.84rem}.table-field{min-height:135px;padding:12px 8px}.room-top h1{font-size:1.7rem}main{padding:10px 14px 28px}footer{padding:18px 14px;flex-direction:column;gap:5px}.pair-grid{grid-template-columns:1fr 1fr}.hero-dice .die{width:72px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 .player .remove-player{grid-column:3;justify-self:end}
+
+/* The window colour is independent of the page and dice-table colours.
+   Companion colours are adjusted by the appearance controls for contrast. */
+:root{--panel-inset:#17221f;--panel-hover:#374b42;--panel-accent:#b1ed89;--active-panel:#344737;--bad-text:#f3ba9a;--page-accent:#b1ed89}
+.panel,dialog{transition:background .18s ease,color .18s ease}
+.brand-dot{color:var(--page-accent)}
+.panel .eyebrow{color:var(--muted)}
+input:not([type=color]):not([type=checkbox]),select,input[type=color],.toggle{background:var(--panel-inset);color:var(--text);border-color:var(--line)}
+input::placeholder,.toggle small,.colour-row small{color:var(--muted)}
+.secondary{background:var(--panel2);border-color:var(--line);color:var(--text)}
+.secondary:not(:disabled):hover{background:var(--panel-hover)}
+.quiet:hover{background:var(--panel-hover)}
+.top-actions .quiet:hover,.room-actions .quiet:hover{background:color-mix(in srgb,var(--bg),#888 24%)}
+.notice,.score-tray{background:var(--panel-inset);color:var(--text);border-color:var(--line)}
+.notice.final{border-color:var(--panel-accent);color:var(--text)}
+.stat.positive,.lobby-code,.winner h2{color:var(--panel-accent)}
+.player.active{background:var(--active-panel);border-color:var(--panel-accent)}
+.player.active .avatar{background:var(--accent);color:var(--ink)}
+.progress{background:var(--line)}.progress>i{background:var(--panel-accent)}
+.history-item,.score-table td{border-color:var(--line)}
+.history-item .bad{color:var(--bad-text)}
+.instructions{color:var(--text)}
+/* Game notices: separate from system errors, neither modal nor clickable. */
+.game-notices{position:fixed;top:max(18px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:20;display:grid;gap:8px;width:min(440px,calc(100vw - 28px));pointer-events:none}
+.game-notice{display:flex;align-items:center;gap:14px;border:1px solid var(--notice-border);border-left:6px solid var(--notice-accent);border-radius:15px;background:var(--notice-bg);color:#fff;padding:15px 18px;box-shadow:0 12px 28px #0006;animation:notice-arrive .25s ease-out both}
+.game-notice.farkle{--notice-bg:#481d25;--notice-border:#a24a58;--notice-accent:#ff8793}
+.game-notice.hot{--notice-bg:#4c2b16;--notice-border:#bb7638;--notice-accent:#ffbf69}
+.game-notice.turn{--notice-bg:#203d60;--notice-border:#6486b2;--notice-accent:#a9d2ff}
+.game-notice-icon{display:grid;place-items:center;flex:none;width:43px;height:43px;background:var(--notice-accent);color:#172126;border-radius:11px;font-size:25px;font-weight:850}
+.game-notice strong{display:block;color:var(--notice-accent);font-size:clamp(1rem,4vw,1.22rem);font-weight:850;line-height:1.15;overflow-wrap:anywhere;letter-spacing:.015em}
+.game-notice p{font-size:.87rem;line-height:1.35;margin:5px 0 0;overflow-wrap:anywhere;color:#f5f5f5}
+@keyframes notice-arrive{from{opacity:0;transform:translateY(-13px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
+/* Visual dice movement only; scoring and results are still host-authoritative. */
+.rolling-dice{perspective:500px}
+.rolling-dice .rolling-die{will-change:transform;animation:dice-tumble .68s cubic-bezier(.15,.55,.42,1) both;transform-origin:50% 65%;box-shadow:0 7px 0 color-mix(in srgb,var(--dice),#000 29%),0 12px 14px #0005}
+.rolling-dice .rolling-die:nth-child(even){animation-name:dice-tumble-alt;animation-delay:25ms}
+.rolling-dice .rolling-die:nth-child(3n){animation-delay:45ms}
+@keyframes dice-tumble{
+  0%{transform:translateY(0) rotate(-12deg) scale(.94)}
+  20%{transform:translateY(-25px) rotate(37deg) scale(.91)}
+  42%{transform:translateY(-1px) rotate(-38deg) scale(1.03)}
+  65%{transform:translateY(-17px) rotate(17deg) scale(.97)}
+  85%{transform:translateY(1px) rotate(-8deg)}
+  100%{transform:translateY(0) rotate(0) scale(1)}
+}
+@keyframes dice-tumble-alt{
+  0%{transform:translateY(0) rotate(14deg) scale(.94)}
+  20%{transform:translateY(-21px) rotate(-36deg) scale(.93)}
+  42%{transform:translateY(0) rotate(35deg) scale(1.02)}
+  65%{transform:translateY(-15px) rotate(-20deg) scale(.98)}
+  85%{transform:translateY(1px) rotate(8deg)}
+  100%{transform:translateY(0) rotate(0) scale(1)}
+}
+@media(max-width:550px){.game-notice{padding:11px 13px;gap:10px}.game-notice-icon{width:36px;height:36px;font-size:21px}}
+@media(prefers-reduced-motion:reduce){.game-notice,.rolling-dice .rolling-die{animation:none!important}}
