@@ -154,10 +154,10 @@ function throwDice(s,player,random) {
   const dice=random(t.remaining);
   requireThat(Array.isArray(dice)&&dice.length===t.remaining&&countDice(dice)!==null,'Invalid dice roll.');
   t.dice=dice;t.hot=false;t.stage='rolled';
-  s.lastRoll={uid:player.uid,name:player.name,dice,farkle:false};
+  s.lastRoll={uid:player.uid,name:player.name,dice,farkle:false,rollRev:s.rev+1,lostPoints:0};
   if(!highlightIndices(dice,s.settings).length){
     s.lastRoll.farkle=true;
-    const lost=t.points; record(s,player,0,'Farkle');
+    const lost=t.points;s.lastRoll.lostPoints=lost;record(s,player,0,'Farkle');
     s.previous={available:false};
     s.notice=player.name+' Farkled'+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+'.';
     return advance(s,player,false);
@@ -239,4 +239,42 @@ export function applyAction(state, action, actor, context={}) {
     }
   }
   s.rev++;return s;
+}
+
+// Presentation-only events derived from authoritative room snapshots.
+// Receipt/presence-only updates must not replay animations or notices.
+export function describeTransition(previous,next,viewer) {
+  const events={roll:null,notices:[]};
+  if(!previous||!next||previous.rev===next.rev)return events;
+  const turnChanged=next.phase==='playing'&&(
+    previous.phase!=='playing'||previous.current!==next.current||previous.turnNo!==next.turnNo
+  );
+  const incoming=next.lastRoll;
+  if(incoming&&previous.phase==='playing'&&['playing','finished'].includes(next.phase)){
+    const prior=previous.lastRoll;
+    // The fallback also supports state written by a host on the older version.
+    const newRoll=incoming.rollRev!==undefined
+      ? incoming.rollRev!==prior?.rollRev
+      : JSON.stringify(incoming)!==JSON.stringify(prior)||
+        (previous.turn?.stage==='ready'&&next.turn?.stage==='rolled'&&previous.current===next.current)||
+        (incoming.farkle&&turnChanged&&previous.turn?.stage==='ready'&&list(next.history)[0]?.kind==='Farkle');
+    if(newRoll&&(incoming.rollRev===undefined||incoming.rollRev===next.rev)&&list(incoming.dice).length){
+      events.roll={uid:incoming.uid,name:incoming.name,dice:list(incoming.dice),farkle:incoming.farkle===true};
+      if(incoming.farkle){
+        const lost=Number(incoming.lostPoints??previous.turn?.points??0);
+        const subject=incoming.uid===viewer?'You':incoming.name;
+        events.notices.push({kind:'farkle',title:'FARKLE!',body:subject+' rolled'+' no scoring dice. '+(lost>0?lost.toLocaleString('en-US')+' unbanked points lost.':'Turn ended.')});
+      }
+    }
+  }
+  if(next.phase==='playing'&&next.turn?.hot&&!previous.turn?.hot&&!turnChanged){
+    const player=currentPlayer(next);
+    events.notices.push({kind:'hot',title:'HOT DICE!',body:player?.uid===viewer?'All six dice scored! Roll six fresh dice or bank.':(player?.name||'Player')+' scored all six dice and can roll again or bank.'});
+  }
+  if(turnChanged){
+    const player=currentPlayer(next);
+    const mine=next.current===viewer;
+    events.notices.push({kind:'turn',title:mine?'YOUR TURN!':(player?.name||'Next player')+'’s turn',body:mine?'Roll the dice when you’re ready.':'Waiting for '+(player?.name||'the next player')+' to roll.'});
+  }
+  return events;
 }
