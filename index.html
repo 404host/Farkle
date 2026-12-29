@@ -52,12 +52,14 @@
       </div>
       <div id="room-content"></div>
     </section>
+    <div id="game-notices" class="game-notices" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     <div id="message" class="toast" role="status" aria-live="polite" hidden></div>
   </main>
   <footer><span>Farkle<span class="brand-dot">.</span> A game of chance and choice.</span><span>Play with friends • No downloads</span></footer>
   <dialog id="appearance-dialog">
     <div class="dialog-head"><div><h2>Appearance</h2><p class="muted">Your colours only. Saved on this device.</p></div><button type="button" class="close" data-close="appearance-dialog" aria-label="Close">×</button></div>
-    <div class="colour-row"><div><label for="background-colour">Background colour</label><small id="background-value"></small></div><input type="color" id="background-colour" value="#142e2a"></div>
+    <div class="colour-row"><div><label for="background-colour">Page background colour</label><small id="background-value"></small></div><input type="color" id="background-colour" value="#142e2a"></div>
+    <div class="colour-row"><div><label for="window-colour">Game window background</label><small id="window-value"></small></div><input type="color" id="window-colour" value="#1a2826"></div>
     <div class="colour-row"><div><label for="dice-colour">Dice colour</label><small id="dice-value"></small></div><input type="color" id="dice-colour" value="#f7eedc"></div>
     <div class="colour-row"><div><label for="highlight-colour">Highlight border colour</label><small id="highlight-value"></small></div><input type="color" id="highlight-colour" value="#adf07e"></div>
     <div class="preview-strip" id="colour-preview"></div>
