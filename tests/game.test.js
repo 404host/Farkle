@@ -126,7 +126,7 @@ test('ties, stale actions, nonhost controls and restart',()=>{
 test('host skip and player removal advance turn',()=>{
   let s=start();
   s=action(s,'skip','a');assert.equal(s.current,'b');
-  s=action(s,'remove','a',{target:'b'});assert.equal(s.current,'c');assert.equal(s.players.some(p=>p.uid==='b'),false);assert.equal(s.banned.b,true);
+  s=action(s,'remove','a',{target:'b'});assert.equal(s.current,'c');assert.equal(s.players.some(p=>p.uid==='b'),false);assert.equal(s.banned.b,10000);
   s=action(s,'remove','a',{target:'c'});assert.equal(s.phase,'finished');assert.deepEqual(s.winners,['a']);
 });
 test('Firebase-empty-field roundtrip and settings validation',()=>{

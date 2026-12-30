@@ -46,3 +46,15 @@ test('sweep deletes only with matching ETag and counts concurrent changes, dry r
   assert.deepEqual(deletions,['AAAA','BBBB']);assert.equal(result.deleted,1);assert.equal(result.changedDuringCheck,1);
   assert.equal(result.occupiedOrRecent,1);
 });
+test('cleanup also discovers 2- and 3-character room codes, but skips invalid keys',async()=>{
+  const reads=[],deleted=[];
+  const fetcher=async(url,options)=>{
+    const parts=url.pathname.split('/').filter(Boolean);
+    if(parts.length===1)return new Response(JSON.stringify({AB:true,ABC:true,A:true,'BAD-KEY':true}));
+    const code=parts[1].replace('.json','');
+    if(options.method==='DELETE'){deleted.push(code);return new Response('null');}
+    reads.push(code);return new Response(JSON.stringify(room()),{headers:{etag:'"verified"'}});
+  };
+  const result=await sweep({databaseURL:'https://test.firebaseio.com',token:'test-token',now,fetcher});
+  assert.deepEqual(reads,['AB','ABC']);assert.deepEqual(deleted,['AB','ABC']);assert.equal(result.deleted,2);
+});

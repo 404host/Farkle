@@ -9,6 +9,7 @@ export const FARKLE_DELAY_MS = ROLL_ANIMATION_MS + 1000;
 export const AWAY_DELAY_MS = 8000;
 export const FIRST_ROLL_DELAY_MS = 15000;
 export const FIRST_ROLL_WARNING_MS = 5000;
+export const KICK_COOLDOWN_MS = 10000;
 export const list = value => Array.isArray(value) ? value.filter(v => v != null) : Object.values(value || {});
 const integer = (v, min, max, fallback) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : fallback;
 export function normalizeSettings(s = {}) {
@@ -97,6 +98,26 @@ export const currentPlayer = state => list(state.players).find(p=>p.uid===state.
 // Late room members spectate until they explicitly opt into the match.
 export function isSpectator(state,uid){
   return ['playing','finished'].includes(state?.phase)&&!list(state.players).some(p=>p.uid===uid&&!p.removed);
+}
+// A kick remains in effect until this member explicitly re-enters after the
+// cooldown. A server-validated member.rejoinedAt is proof of that re-entry.
+// Old boolean bans can be cleared by a new explicit rejoin after upgrading.
+export function memberKicked(state,uid,member){
+  const kick=state?.banned?.[uid];
+  if(!kick)return false;
+  const returned=member?.rejoinedAt;
+  return !(Number.isFinite(returned)&&(kick===true||(Number.isFinite(kick)&&returned>=kick)));
+}
+export function kickRemaining(state,uid,now=Date.now()){
+  const kick=state?.banned?.[uid];
+  return Number.isFinite(kick)?Math.max(0,kick-now):0;
+}
+export function effectiveBans(state,members){
+  const bans={...state?.banned};
+  for(const member of list(members)){
+    if(bans[member.uid]&&!memberKicked(state,member.uid,member))delete bans[member.uid];
+  }
+  return bans;
 }
 export function canJoinGame(state,uid){
   return state?.phase==='playing'&&!state.banned?.[uid]&&
@@ -344,7 +365,7 @@ function throwDice(s,player,random,now) {
 // It is pure except for the injected roll function. Throws instead of applying illegal actions.
 export function applyAction(state, action, actor, context={}) {
   const s=structuredClone(state);
-  s.settings=normalizeSettings(s.settings);s.players=list(s.players).map(p=>({...p,score:nonnegativeScore(p)}));s.banned=s.banned||{};s.receipts=s.receipts||{};
+  s.settings=normalizeSettings(s.settings);s.players=list(s.players).map(p=>({...p,score:nonnegativeScore(p)}));s.banned=effectiveBans(s,context.members);s.receipts=s.receipts||{};
   s.rev=Number(s.rev)||0;
   const host=actor===context.host, type=action.type;
   const now=Number.isFinite(context.now)?context.now:0;
@@ -429,14 +450,17 @@ export function applyAction(state, action, actor, context={}) {
     const target=String(action.target||'');
     const member=list(context.members).find(m=>m.uid===target);
     requireThat(target&&target!==context.host&&member&&!s.banned[target],'Cannot kick that player.');
-    s.banned[target]=true;
+    // Use the host's Firebase-adjusted clock when available. Ensure a fresh
+    // kick always supersedes any previous validated rejoin marker.
+    const kickNow=Number.isFinite(context.serverNow)?context.serverNow:now;
+    s.banned[target]=Math.max(kickNow,Number(member.rejoinedAt)||0)+KICK_COOLDOWN_MS;
     const player=s.players.find(p=>p.uid===target);
     const newest=list(s.history)[0];
     if(s.previous?.available&&(s.previous.uid===target||(!s.previous.uid&&newest?.uid===target&&newest.kind==='Banked')))s.previous={available:false};
     s.history=list(s.history).filter(h=>h.uid!==target);
     if(s.lastRoll?.uid===target)delete s.lastRoll;
     delete s.receipts[target];
-    s.notice=member.name+' was kicked.';
+    s.notice=member.name+' was kicked and can rejoin after 10 seconds.';
     if(s.phase==='playing'&&player&&!player.removed){
       // Temporarily retain the old seat so advance() can find the correct
       // next player and update round/final-turn order before purging it.
@@ -449,7 +473,7 @@ export function applyAction(state, action, actor, context={}) {
       }
     }
     // The kicked member is no longer a scoring participant. Keep only the
-    // room-local ban; remove their score, earned turns, and recent history.
+    // room-local cooldown/re-entry record; remove their score, earned turns, and recent history.
     s.players=s.players.filter(p=>p.uid!==target);
     s.finalRemaining=list(s.finalRemaining).filter(id=>id!==target);
     if(s.current===target)delete s.current;

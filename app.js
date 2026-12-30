@@ -1,7 +1,7 @@
 import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS,awayDeadline,firstRollDeadline,FIRST_ROLL_DELAY_MS,FIRST_ROLL_WARNING_MS,lostTurns,visibleTurnPoints,farkleRisk,isSpectator,canJoinGame,roomLeaderboard } from './game.js';
 import { OnlineRoom,LocalRoom,configured,roomCode,cleanCode,cleanName } from './multiplayer.js';
-import { countdownSeconds,showFirstRollWarning,clampPanelPosition,turnCueKey,soundCueKey,contrastCueColour } from './ui-helpers.js';
-import { TurnSound } from './turn-sound.js';
+import { countdownSeconds,showFirstRollWarning,clampPanelPosition,turnCueKey,unstartedCue,contrastCueColour } from './ui-helpers.js';
+import { TurnSound,TurnCuePlayer } from './turn-sound.js';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=v=>Number(v||0).toLocaleString('en-US');
@@ -20,7 +20,8 @@ const turnSound=new TurnSound(
   ()=>new Audio(new URL('./turn-chime.wav',import.meta.url).href)
 );
 const TURN_PULSE_MS=1000;
-let lastTurnCue=null,lastSoundCue=null,pulseStarted=null,pulseTimer=null;
+let lastTurnCue=null,pulseStarted=null,pulseTimer=null;
+const cuePlayer=new TurnCuePlayer(turnSound,{isCurrent:key=>{const cue=currentSoundCue();return cue.key===key&&cue.allowed&&cue.unstarted;}});
 let session=null,view=null,selected=[],lastRev=-1,lastReceipt='',busy=false,toastTimer,entering=false;
 let rollAnimation=null,rollTimer,rollInterval,noticeTimer,avatarTimer,farkleHold=null,farkleHoldTimer;
 let chatOpen=false,chatSending=false,chatUnread=0,chatKnown=null,chatSignature='';
@@ -169,25 +170,21 @@ function clearTurnPulse(){
   document.querySelector('.table-field.turn-pulse')?.classList.remove('turn-pulse');
 }
 function resetVisualCue(){lastTurnCue=null;clearTurnPulse();}
-function resetTurnCue(){resetVisualCue();lastSoundCue=null;turnSound.stop();}
-function syncTurnSound(){
-  const actual=view&&turnCueKey(view.state,view.uid);
-  if(!actual||actual!==lastSoundCue){
-    if(lastSoundCue!==null)turnSound.stop();
-    lastSoundCue=null;
-  }
-  if(!actual||!alerts.sound||!view.connected||!hostActive()||$('room').hidden){
-    turnSound.stop();return;
-  }
-  // Firebase updates can arrive while a background tab's visual timers are
-  // throttled. Sound uses the resolved authoritative turn in that case.
-  const key=soundCueKey(view.state,farkleHold?.state||view.state,view.uid,document.hidden);
-  if(!key||key===lastSoundCue)return;
-  lastSoundCue=key;
-  void turnSound.play(()=>Boolean(alerts.sound&&view?.connected&&hostActive()&&
-    !$('room').hidden&&lastSoundCue===key&&turnCueKey(view.state,view.uid)===key));
+function resetTurnCue(){resetVisualCue();cuePlayer.reset();}
+function currentSoundCue(){
+  const state=view?.state,key=turnCueKey(state,view?.uid);
+  return {key,allowed:Boolean(key&&alerts.sound&&view?.connected&&hostActive()&&!$('room').hidden),
+    unstarted:unstartedCue(state,Date.now())};
 }
-document.addEventListener('visibilitychange',syncTurnSound);
+function syncTurnSound(force=false){
+  const cue=currentSoundCue();
+  cuePlayer.sync(cue.key,cue.allowed,cue.unstarted,force===true);
+}
+// The authoritative game already waits for the Farkle reveal before passing
+// the turn. Do not depend on potentially throttled local animation timers.
+document.addEventListener('visibilitychange',()=>syncTurnSound(!document.hidden));
+window.addEventListener('focus',()=>syncTurnSound(true));
+window.addEventListener('pageshow',()=>syncTurnSound(true));
 function syncTurnCue(s){
   // Use the actually revealed game state: never alert the next player
   // while a previous player's Farkle animation is still being held.
@@ -211,12 +208,32 @@ function syncTurnCue(s){
 function syncAlertPreferences(){
   $('turn-sound-toggle').checked=alerts.sound;
   $('turn-visual-toggle').checked=alerts.visual;
+  $('test-turn-sound').disabled=!alerts.sound;
   storage.set('farkle.turnAlerts',alerts);
 }
-function unlockTurnSound(){if(alerts.sound)turnSound.unlock();}
+function unlockTurnSound(event){
+  if(!alerts.sound||['test-turn-sound','turn-sound-toggle'].includes(event.target?.id))return;
+  turnSound.unlock();syncTurnSound(true);
+}
 document.addEventListener('click',unlockTurnSound,true);
 document.addEventListener('keydown',unlockTurnSound,true);
-$('turn-sound-toggle').addEventListener('change',e=>{alerts.sound=e.target.checked;syncAlertPreferences();if(alerts.sound)turnSound.unlock();else turnSound.stop();});
+$('turn-sound-toggle').addEventListener('change',e=>{
+  alerts.sound=e.target.checked;syncAlertPreferences();
+  $('turn-sound-status').textContent='';
+  if(alerts.sound)turnSound.unlock();
+  else cuePlayer.cancel();
+  syncTurnSound(true);
+});
+$('test-turn-sound').addEventListener('click',async ()=>{
+  if(!alerts.sound)return;
+  const button=$('test-turn-sound'),status=$('turn-sound-status');
+  button.disabled=true;status.textContent='Testing…';
+  const ok=await cuePlayer.preview();
+  button.disabled=!alerts.sound;
+  status.textContent=!alerts.sound?'':ok?'Chime started. If you did not hear it, check Chrome or device sound settings.':
+    'Sound could not start. Check Chrome sound settings and try again.';
+  syncTurnSound();
+});
 $('turn-visual-toggle').addEventListener('change',e=>{alerts.visual=e.target.checked;syncAlertPreferences();if(!alerts.visual)clearTurnPulse();});
 syncAlertPreferences();
 document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
@@ -332,11 +349,12 @@ $('room-code').value=queryCode||savedProfile.code||'';
 function updateView(newView){
   const previous=view;
   view=newView;
+  syncTurnSound();
   const playRev=view.state.gameplayRev??view.state.rev;
   if(lastRev!==playRev){selected=[];lastRev=playRev;}
   const receipt=view.state.receipts?.[view.uid];
   if(receipt&&receipt.id!==lastReceipt){lastReceipt=receipt.id;if(!receipt.ok)toast(receipt.message);}
-  if(view.state.banned?.[view.uid]){toast('You were kicked from the room.');exitRoom(false);return;}
+  if(view.state.banned?.[view.uid]){toast('You were kicked from the room. You can rejoin after 10 seconds.');exitRoom(false);return;}
   if(previous?.state.phase==='lobby'&&view.state.phase!=='lobby'&&$('settings-dialog').open)$('settings-dialog').close();
   const events=describeTransition(previous?.state,view.state,view.uid);
   if(events.roll)beginRoll(events.roll,events.notices);
@@ -563,7 +581,7 @@ function updateAwayCountdown(){
     timer.textContent=String(countdownSeconds(deadline,now,FIRST_ROLL_DELAY_MS/1000));
   }
 }
-setInterval(updateAwayCountdown,250);
+setInterval(()=>{updateAwayCountdown();syncTurnSound();},250);
 $('room-content').addEventListener('click',e=>{
   const button=e.target.closest('button');
   if(!button||button.disabled||!view)return;
@@ -574,7 +592,7 @@ $('room-content').addEventListener('click',e=>{
   }
   if(button.dataset.remove){
     const p=view.members.find(m=>m.uid===button.dataset.remove);
-    if(p&&confirm('Kick '+p.name+' from this room? Their score, saved turns and turn history will be removed. They cannot rejoin this room.'))send({type:'remove',target:p.uid});return;
+    if(p&&confirm('Kick '+p.name+' from this room? Their score, saved turns and turn history will be removed. They can rejoin after 10 seconds, but their old points and turns will not return.'))send({type:'remove',target:p.uid});return;
   }
   const type=button.dataset.action;
   if(type==='invite')return copyInvite();

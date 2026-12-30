@@ -53,7 +53,7 @@ function mockRoom(){
 }
 test('room codes and configuration detection',()=>{
   assert.equal(cleanCode(' aB 12 '),'AB12');assert.ok(validCode(roomCode()));
-  assert.equal(validCode('A/BC12'),false);
+  assert.equal(validCode('A/BC12'),false);assert.equal(validCode('AB'),true);assert.equal(validCode('ABC'),true);assert.equal(validCode('A'),false);assert.equal(validCode('ABCDEFGHIJKLMNOPQ'),false);
   assert.equal(typeof configured(),"boolean");
 });
 test('simulated transport: host authority, stale/illegal request, transaction retry, game synchronization',async()=>{
@@ -281,10 +281,10 @@ test('host can remove spectator; banned, closed and full rooms reject new joins'
   try{
     await host.send({type:'start'});await host.pump();
     late=await join('late');await host.send({type:'remove',target:'late'});await host.pump();
-    assert.equal(host.latest.state.banned.late,true);
+    assert.ok(host.latest.state.banned.late>Date.now());
     assert.equal(host.latest.state.players.length,2);
     assert.equal(host.latest.state.current,'host');
-    await assert.rejects(join('late'),/removed/);
+    await assert.rejects(join('late'),/kicked.*Rejoin in/);
     await assert.rejects(late.sendChat('cannot send'),/cannot chat/);
     for(let i=0;i<10;i++)write('rooms/CODE1234/members/p'+i,{name:'Player '+i,joinedAt:i+10});
     await assert.rejects(join('overflow'),/full/);
@@ -321,7 +321,7 @@ test('host kick removes member from lobby and scoreboard plus history, preservin
     assert.ok(s.history.some(h=>h.uid==='guest'));
     await host.send({type:'remove',target:'guest'});await host.pump();
     const after=read('rooms/CODE1234/state');
-    assert.equal(after.banned.guest,true);
+    assert.ok(after.banned.guest>Date.now());
     assert.equal(host.members.some(m=>m.uid==='guest'),false);
     assert.equal(third.members.some(m=>m.uid==='guest'),false);
     assert.ok(!after.players.some(p=>p.uid==='guest'));
@@ -361,4 +361,47 @@ test('spectator joinGame flows through the host request queue and room wins sync
     assert.equal(guest.latest.state.phase,'lobby');
     assert.deepEqual(errors,[]);
   }finally{await late?.leave();await guest.leave();await host.leave();}
+});
+
+test('after cooling down a kicked member explicitly rejoins as spectator, chats, and joins at zero',async()=>{
+  const {host,guest,join,read,write,errors}=mockRoom();let third,returned;
+  try{
+    third=await join('third','Third player');
+    await host.send({type:'start'});await host.pump();
+    await host.send({type:'remove',target:'guest'});await host.pump();
+    assert.ok(host.latest.state.banned.guest>Date.now());
+    assert.ok(!host.members.some(m=>m.uid==='guest'));
+    await assert.rejects(join('guest'),/kicked.*Rejoin in/);
+    await assert.rejects(guest.sendChat('too soon'),/cannot chat/);
+    // Simulate the passage of ten seconds without slowing the test.
+    write('rooms/CODE1234/state/banned/guest',Date.now()-1);
+    // Expiry alone cannot restore the removed player or permit chat.
+    assert.ok(!host.members.some(m=>m.uid==='guest'));
+    await assert.rejects(guest.sendChat('still not returned'),/cannot chat/);
+    returned=await join('guest','Guest');
+    const marker=read('rooms/CODE1234/members/guest/rejoinedAt');
+    assert.ok(marker>=read('rooms/CODE1234/state/banned/guest'));
+    assert.ok(host.members.some(m=>m.uid==='guest'));
+    let displayed;returned.listener=v=>{displayed=v;};returned.emit();
+    assert.equal(displayed.state.banned.guest,undefined);
+    assert.ok(!returned.latest.state.players.some(p=>p.uid==='guest'));
+    await returned.sendChat('I am back');
+    await returned.send({type:'joinGame'});await host.pump();
+    const p=returned.latest.state.players.find(p=>p.uid==='guest');
+    assert.equal(p.score,0);assert.equal(p.lostTurns,0);
+    assert.equal(returned.latest.state.banned.guest,undefined);
+    assert.deepEqual(errors,[]);
+  }finally{await returned?.leave();await third?.leave();await host.leave();await guest.leave();}
+});
+test('rules permit 2-character rooms and require server-validated return after the kick deadline',()=>{
+  const room=JSON.parse(readFileSync(new URL('../database.rules.json',import.meta.url),'utf8')).rules.rooms.$code;
+  assert.ok(room['.read'].includes('{2,16}'));assert.ok(room['.write'].includes('{2,16}'));
+  const check=room.members.$uid.rejoinedAt['.validate'];
+  assert.match(check,/newData\.val\(\) <= now/);
+  assert.match(check,/now >= root.*state\/banned/);
+  assert.match(check,/newData\.val\(\) >= root.*state\/banned/);
+  assert.match(room.requests.$uid['.write'],/rejoinedAt.*state\/banned/);
+  assert.match(room.chat.$message['.write'],/rejoinedAt.*state\/banned/);
+  assert.match(room.state['.write'],/meta\/host/);
+  assert.match(room['.write'],/ZNj907JIbrNnNnfzb3vAVMZppPw2/);
 });

@@ -41,7 +41,7 @@ export async function sweep({databaseURL,token,dryRun=false,fetcher=fetch,now=Da
   const counts={checked:0,occupiedOrRecent:0,eligible:0,deleted:0,legacyStarted:0,legacyReset:0,changedDuringCheck:0};
   const keys=await (await req('/rooms',{}, {shallow:true})).json();
   for(const key of Object.keys(keys||{})){
-    if(!/^[A-Z0-9]{4,16}$/.test(key))continue;
+    if(!/^[A-Z0-9]{2,16}$/.test(key))continue;
     const path='/rooms/'+key;
     const read=await req(path,{headers:{'X-Firebase-ETag':'true'}});
     const room=await read.json();counts.checked++;
