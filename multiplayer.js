@@ -1,5 +1,5 @@
 import { firebaseConfig } from './firebase-config.js';
-import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS } from './game.js';
+import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS, awayDeadline } from './game.js';
 const SDK='https://www.gstatic.com/firebasejs/13.5.1/';
 let firebase;
 export const configured = () => Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId && firebaseConfig.databaseURL);
@@ -12,6 +12,13 @@ export const cleanCode=s=>String(s||'').trim().toUpperCase().replace(/\s/g,'');
 export const validCode=s=>/^[A-Z0-9]{4,16}$/.test(s);
 export const cleanName=s=>String(s||'').trim().slice(0,24);
 export const cleanColour=s=>/^#[0-9a-f]{6}$/i.test(s||'')?s.toLowerCase():'#3c5649';
+export const CHAT_LIMIT=100;
+export const CHAT_MAX_LENGTH=500;
+export function orderedChat(chat){
+  return Object.entries(chat||{}).filter(([,message])=>message&&typeof message.text==='string')
+    .map(([id,message])=>({...message,id}))
+    .sort((a,b)=>(a.createdAt||0)-(b.createdAt||0)||a.id.localeCompare(b.id));
+}
 export async function connectFirebase(){
   if(!configured())throw new Error('Online play is not configured. Follow the Firebase setup in README.md, or choose offline practice.');
   if(firebase)return firebase;
@@ -30,7 +37,7 @@ export class OnlineRoom {
     this.base=fb.db.ref(fb.database,'rooms/'+code);
     this.child=(path)=>fb.db.child(this.base,path);
     this.latest=null;this.connected=false;this.closed=false;this.running=false;
-    this.unsubs=[];this.pending=false;this.farkleTimer=null;this.farkleKey=null;this.resolvingFarkle=false;
+    this.unsubs=[];this.pending=false;this.farkleTimer=null;this.farkleKey=null;this.resolvingFarkle=false;this.awayTimer=null;this.awayKey=null;this.resolvingAway=false;this.trimmingChat=false;
   }
   static async enter({name,code,create,listener,error,avatarColour}){
     const fb=await connectFirebase(), normalized=cleanName(name);
@@ -67,10 +74,10 @@ export class OnlineRoom {
       if(this.closed)return;
       this.latest=snapshot.val();
       if(!this.latest){this.error('Room no longer exists.');return;}
-      this.emit();this.scheduleFarkle();this.pump();
+      this.emit();this.scheduleFarkle();this.scheduleAway();this.pump();this.trimChat();
     },err=>this.error('Room connection: '+err.message)));
     this.unsubs.push(db.onValue(db.ref(database,'.info/connected'),async snap=>{
-      this.connected=snap.val()===true;this.emit();this.scheduleFarkle();
+      this.connected=snap.val()===true;this.emit();this.scheduleFarkle();this.scheduleAway();
       if(this.connected&&!this.closed){
         try{
           // Each connection has its own presence record. A stale connection's
@@ -98,7 +105,25 @@ export class OnlineRoom {
   emit(){
     if(!this.latest||this.closed)return;
     this.listener({state:this.latest.state,uid:this.uid,host:this.host,members:this.members,
-      code:this.code,online:true,connected:this.connected,pending:Boolean(this.latest.requests?.[this.uid])||this.pending});
+      code:this.code,online:true,connected:this.connected,pending:Boolean(this.latest.requests?.[this.uid])||this.pending,chat:orderedChat(this.latest.chat).slice(-CHAT_LIMIT)});
+  }
+  async sendChat(raw){
+    if(this.closed||!this.connected)throw new Error('Connection lost. Wait for reconnection.');
+    const member=this.latest?.members?.[this.uid];
+    if(!member||this.latest.state?.banned?.[this.uid]||this.latest.state?.phase==='closed')throw new Error('You cannot chat in this room.');
+    const text=String(raw??'').trim();
+    if(!text||text.length>CHAT_MAX_LENGTH)throw new Error('Enter a message of 1–500 characters.');
+    const {db}=this.fb;
+    await db.set(this.child('chat/'+crypto.randomUUID()),{uid:this.uid,name:member.name,text,createdAt:db.serverTimestamp()});
+  }
+  async trimChat(){
+    if(this.closed||!this.connected||this.host!==this.uid||this.trimmingChat)return;
+    const old=orderedChat(this.latest?.chat).slice(0,-CHAT_LIMIT);
+    if(!old.length)return;
+    this.trimmingChat=true;
+    try{await this.fb.db.update(this.child('chat'),Object.fromEntries(old.map(m=>[m.id,null])));}
+    catch(e){if(!this.closed&&this.connected)console.warn('Chat history cleanup:',e);}
+    finally{this.trimmingChat=false;}
   }
   async setAvatar(colour){
     this.avatarColour=cleanColour(colour);
@@ -128,6 +153,36 @@ export class OnlineRoom {
       },{applyLocally:false});
     }catch(e){if(!this.closed&&this.connected)this.error('Farkle sync: '+e.message);}
     finally{this.resolvingFarkle=false;this.scheduleFarkle();}
+  }
+  scheduleAway(retryDelay=0){
+    const state=this.latest?.state,deadline=state?awayDeadline(state):null;
+    if(this.closed||!this.connected||this.host!==this.uid||deadline===null){
+      clearTimeout(this.awayTimer);this.awayTimer=null;this.awayKey=null;return;
+    }
+    const key=state.current+':'+state.turnNo+':'+deadline;
+    if(this.resolvingAway||(this.awayTimer&&this.awayKey===key))return;
+    clearTimeout(this.awayTimer);this.awayKey=key;
+    this.awayTimer=setTimeout(()=>{
+      this.awayTimer=null;this.resolveAway(key);
+    },Math.max(retryDelay,deadline-Date.now(),0));
+  }
+  async resolveAway(key){
+    if(this.closed||!this.connected||this.host!==this.uid||this.resolvingAway)return;
+    // Process any already submitted return/action first.
+    if(this.running||Object.keys(this.latest?.requests||{}).length){
+      this.pump();this.scheduleAway(100);return;
+    }
+    this.resolvingAway=true;let failed=false;
+    const now=Date.now();
+    try{
+      await this.fb.db.runTransaction(this.child('state'),current=>{
+        if(!current)return;
+        const deadline=awayDeadline(current);
+        if(deadline===null||now<deadline||key!==current.current+':'+current.turnNo+':'+deadline)return;
+        return applyAction(current,{type:'skipAway',rev:current.rev},this.uid,{host:this.uid,now,members:this.members});
+      },{applyLocally:false});
+    }catch(e){failed=true;if(!this.closed&&this.connected)this.error('Away timer sync: '+e.message);}
+    finally{this.resolvingAway=false;this.scheduleAway(failed?2000:0);}
   }
   async send(action){
     if(this.closed||!this.connected)throw new Error('Connection lost. Wait for reconnection.');
@@ -167,10 +222,10 @@ export class OnlineRoom {
         await db.remove(this.child('requests/'+actor));
       }
     }catch(e){failed=true;if(!this.closed&&this.connected)this.error('Host sync: '+e.message);}
-    finally{this.running=false;this.scheduleFarkle();if(!this.closed&&this.connected&&Object.keys(this.latest?.requests||{}).length)setTimeout(()=>this.pump(),failed?2000:50);}
+    finally{this.running=false;this.scheduleFarkle();this.scheduleAway();if(!this.closed&&this.connected&&Object.keys(this.latest?.requests||{}).length)setTimeout(()=>this.pump(),failed?2000:50);}
   }
   async leave(){
-    this.closed=true;clearTimeout(this.farkleTimer);this.farkleTimer=null;
+    this.closed=true;clearTimeout(this.farkleTimer);this.farkleTimer=null;clearTimeout(this.awayTimer);this.awayTimer=null;
     this.unsubs.forEach(fn=>fn());
     try{
       if(this.connected&&this.presence){

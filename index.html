@@ -47,10 +47,20 @@
         <div class="room-actions">
           <span id="connection" class="connection"><i></i> Connected</span>
           <button class="secondary compact" id="invite-button">Copy invite link</button>
+          <button type="button" class="secondary compact" id="chat-toggle" aria-controls="chat-panel" aria-expanded="false" hidden>Chat</button>
           <button class="quiet" id="leave-button">Leave</button>
         </div>
       </div>
       <div id="room-content"></div>
+      <section id="chat-panel" class="panel chat-panel" aria-label="Room chat" hidden>
+        <div class="chat-head"><h3>Room chat</h3><button type="button" class="quiet chat-close" id="chat-close" aria-label="Close chat">×</button></div>
+        <div id="chat-log" class="chat-log" role="log" aria-live="polite" aria-label="Chat messages"></div>
+        <form id="chat-form" class="chat-form">
+          <input id="chat-input" aria-label="Chat message" maxlength="500" autocomplete="off" placeholder="Type a message…">
+          <button type="submit" class="primary" id="chat-send" disabled>Send</button>
+        </form>
+        <div id="chat-error" class="chat-error" role="status"></div>
+      </section>
     </section>
     <div id="game-notices" class="game-notices" role="status" aria-live="polite" aria-atomic="true" hidden></div>
     <div id="message" class="toast" role="status" aria-live="polite" hidden></div>

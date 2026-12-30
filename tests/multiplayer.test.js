@@ -24,6 +24,8 @@ function mockRoom(){
   const db={
     ref:(_,path)=>path,child:(path,rel)=>path+'/'+rel,
     get:async path=>({val:()=>read(path)}),
+    serverTimestamp:()=>Date.now(),
+    update:async(path,values)=>{for(const [k,v] of Object.entries(values))write(path+'/'+k,v);},
     set:async(path,val)=>write(path,val),
     remove:async path=>write(path,null),
     runTransaction:async(path,updater)=>{
@@ -98,4 +100,68 @@ test('host schedules automatic failed-roll resolution, and avatar colour syncs',
   assert.deepEqual(host.latest.state,guest.latest.state);
   assert.deepEqual(errors,[]);
   await host.leave();await guest.leave();
+});
+test('away deadline is synchronized across clients; only the host skips, and returning cancels stale timers',async()=>{
+  const {AWAY_DELAY_MS,awayDeadline}=await import('../game.js');
+  const {host,guest,write,errors}=mockRoom();
+  try{
+    let s=applyAction(newRoom({entry:0}),{type:'start',rev:0},'host',{host:'host',members:host.members});
+    s=applyAction(s,{type:'away',rev:s.rev},'host',{host:'host',now:Date.now()-AWAY_DELAY_MS+150});
+    write('rooms/CODE1234/state',s);
+    guest.scheduleAway();assert.equal(guest.awayTimer,null);
+    host.scheduleAway();assert.ok(host.awayTimer);
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.equal(guest.latest.state.current,'guest');
+    assert.equal(guest.latest.state.players[0].lostTurns,1);
+    assert.deepEqual(host.latest.state,guest.latest.state);
+    s=applyAction(host.latest.state,{type:'away',rev:host.latest.state.rev},'guest',{host:'host',now:Date.now()-AWAY_DELAY_MS+150});
+    write('rooms/CODE1234/state',s);host.scheduleAway();
+    const key=s.current+':'+s.turnNo+':'+awayDeadline(s);
+    await guest.send({type:'back'});await host.pump();
+    await new Promise(resolve=>setTimeout(resolve,250));
+    await host.resolveAway(key);
+    assert.equal(host.latest.state.current,'guest');
+    assert.equal(host.latest.state.players[1].lostTurns,0);
+    assert.deepEqual(errors,[]);
+  }finally{await host.leave();await guest.leave();}
+});
+test('chat messages sync independently of game revision and are length checked',async()=>{
+  const {host,guest,read,errors}=mockRoom();
+  try{
+    let seen;host.listener=v=>{seen=v};
+    const rev=host.latest.state.rev;
+    await guest.sendChat(' Hello team! ');
+    assert.equal(seen.chat.length,1);
+    assert.equal(seen.chat[0].text,'Hello team!');
+    assert.equal(seen.chat[0].uid,'guest');
+    assert.equal(seen.chat[0].name,'Guest');
+    assert.equal(read('rooms/CODE1234/state').rev,rev);
+    await assert.rejects(guest.sendChat(' '),/1–500/);
+    await assert.rejects(guest.sendChat('x'.repeat(501)),/1–500/);
+    assert.deepEqual(errors,[]);
+  }finally{await host.leave();await guest.leave();}
+});
+test('host trims room chat to latest 100; guests do not trim',async()=>{
+  const {host,guest,write,read}=mockRoom();
+  try{
+    const chat=Object.fromEntries(Array.from({length:105},(_,i)=>['msg'+i,{uid:'guest',name:'Guest',text:String(i),createdAt:i}]));
+    write('rooms/CODE1234/chat',chat);
+    await guest.trimChat();
+    assert.equal(Object.keys(read('rooms/CODE1234/chat')).length,105);
+    await host.trimChat();
+    assert.equal(Object.keys(read('rooms/CODE1234/chat')).length,100);
+    assert.equal(read('rooms/CODE1234/chat/msg0'),null);
+    assert.equal(read('rooms/CODE1234/chat/msg104').text,'104');
+  }finally{await host.leave();await guest.leave();}
+});
+test('chat rules restrict creation to authenticated members, immutable own messages, and host pruning',()=>{
+  const rules=JSON.parse(readFileSync(new URL('../database.rules.json',import.meta.url),'utf8')).rules.rooms.$code;
+  const chat=rules.chat.$message;
+  assert.match(chat['.write'],/members.*auth.uid/);
+  assert.match(chat['.write'],/!data.exists/);
+  assert.match(chat['.write'],/state\/banned/);
+  assert.match(chat.text['.validate'],/length <= 500/);
+  assert.match(chat.name['.validate'],/members/);
+  assert.equal(chat.$other['.validate'],false);
+  assert.match(rules['.write'],/ZNj907JIbrNnNnfzb3vAVMZppPw2/);
 });
