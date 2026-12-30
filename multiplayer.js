@@ -1,5 +1,5 @@
 import { firebaseConfig } from './firebase-config.js';
-import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS, turnTimeout, isSpectator } from './game.js';
+import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS, turnTimeout, isSpectator, canJoinGame } from './game.js';
 const SDK='https://www.gstatic.com/firebasejs/13.5.1/';
 let firebase;
 export const configured = () => Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId && firebaseConfig.databaseURL);
@@ -190,7 +190,9 @@ export class OnlineRoom {
     if(this.closed||!this.connected)throw new Error('Connection lost. Wait for reconnection.');
     if(this.pending||this.latest?.requests?.[this.uid])throw new Error('Your previous action is still processing.');
     if(!this.latest?.state||this.latest.state.banned?.[this.uid])throw new Error('You cannot act in this room.');
-    if(this.uid!==this.host&&isSpectator(this.latest.state,this.uid))throw new Error('You are spectating. You can play in the next game.');
+    if(action.type==='joinGame'){
+      if(!canJoinGame(this.latest.state,this.uid))throw new Error('You cannot join this game right now.');
+    }else if(this.uid!==this.host&&isSpectator(this.latest.state,this.uid))throw new Error('You are spectating. Join the game first.');
     this.pending=true;this.emit();
     try{
       const payload={...action,rev:this.latest.state.rev,id:crypto.randomUUID()};

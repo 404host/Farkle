@@ -1,6 +1,6 @@
-import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS,awayDeadline,firstRollDeadline,FIRST_ROLL_DELAY_MS,FIRST_ROLL_WARNING_MS,lostTurns,visibleTurnPoints,farkleRisk,isSpectator } from './game.js';
+import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS,awayDeadline,firstRollDeadline,FIRST_ROLL_DELAY_MS,FIRST_ROLL_WARNING_MS,lostTurns,visibleTurnPoints,farkleRisk,isSpectator,canJoinGame,roomLeaderboard } from './game.js';
 import { OnlineRoom,LocalRoom,configured,roomCode,cleanCode,cleanName } from './multiplayer.js';
-import { countdownSeconds,showFirstRollWarning,clampPanelPosition,turnCueKey,contrastCueColour } from './ui-helpers.js';
+import { countdownSeconds,showFirstRollWarning,clampPanelPosition,turnCueKey,soundCueKey,contrastCueColour } from './ui-helpers.js';
 import { TurnSound } from './turn-sound.js';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -15,9 +15,12 @@ let preferences={...defaults,...storage.read('farkle.appearance',{})};
 for(const k of Object.keys(defaults))if(!colourPattern.test(preferences[k]))preferences[k]=defaults[k];
 let alerts={sound:true,visual:true,...storage.read('farkle.turnAlerts',{})};
 alerts={sound:alerts.sound!==false,visual:alerts.visual!==false};
-const turnSound=new TurnSound(()=>{const Audio=window.AudioContext||window.webkitAudioContext;return Audio?new Audio():null;});
+const turnSound=new TurnSound(
+  ()=>{const AudioContext=window.AudioContext||window.webkitAudioContext;return AudioContext?new AudioContext():null;},
+  ()=>new Audio(new URL('./turn-chime.wav',import.meta.url).href)
+);
 const TURN_PULSE_MS=1000;
-let lastTurnCue=null,pulseStarted=null,pulseTimer=null;
+let lastTurnCue=null,lastSoundCue=null,pulseStarted=null,pulseTimer=null;
 let session=null,view=null,selected=[],lastRev=-1,lastReceipt='',busy=false,toastTimer,entering=false;
 let rollAnimation=null,rollTimer,rollInterval,noticeTimer,avatarTimer,farkleHold=null,farkleHoldTimer;
 let chatOpen=false,chatSending=false,chatUnread=0,chatKnown=null,chatSignature='';
@@ -148,20 +151,51 @@ function rollMarkup(){
 }
 function openDialog(id){const el=$(id);if(!el.open)el.showModal();}
 function closeDialogs(){document.querySelectorAll('dialog[open]').forEach(d=>d.close());}
+function renderLeaderboard(){
+  const allowed=Boolean(view?.online&&view.state.phase!=='closed');
+  $('leaderboard-button').hidden=!allowed;
+  if(!allowed)return;
+  const entries=roomLeaderboard(farkleHold?.state||view.state,view.members);
+  $('leaderboard-content').innerHTML=entries.length?
+    '<table class="score-table leaderboard-table"><thead><tr><th scope="col">Rank</th><th scope="col">Name</th><th scope="col">Wins</th></tr></thead><tbody>'+
+    entries.map((p,i)=>{
+      const rank=entries.findIndex(e=>e.wins===p.wins)+1;
+      return '<tr class="'+(p.wins>0&&rank===1?'leader':'')+'"><td>'+rank+'</td><td>'+esc(p.name)+'</td><td>'+fmt(p.wins)+'</td></tr>';
+    }).join('')+'</tbody></table>':'<p class="muted">No completed matches yet.</p>';
+}
+$('leaderboard-button').addEventListener('click',()=>{renderLeaderboard();openDialog('leaderboard-dialog');});
 function clearTurnPulse(){
   clearTimeout(pulseTimer);pulseTimer=null;pulseStarted=null;
   document.querySelector('.table-field.turn-pulse')?.classList.remove('turn-pulse');
 }
-function resetTurnCue(){lastTurnCue=null;clearTurnPulse();}
+function resetVisualCue(){lastTurnCue=null;clearTurnPulse();}
+function resetTurnCue(){resetVisualCue();lastSoundCue=null;turnSound.stop();}
+function syncTurnSound(){
+  const actual=view&&turnCueKey(view.state,view.uid);
+  if(!actual||actual!==lastSoundCue){
+    if(lastSoundCue!==null)turnSound.stop();
+    lastSoundCue=null;
+  }
+  if(!actual||!alerts.sound||!view.connected||!hostActive()||$('room').hidden){
+    turnSound.stop();return;
+  }
+  // Firebase updates can arrive while a background tab's visual timers are
+  // throttled. Sound uses the resolved authoritative turn in that case.
+  const key=soundCueKey(view.state,farkleHold?.state||view.state,view.uid,document.hidden);
+  if(!key||key===lastSoundCue)return;
+  lastSoundCue=key;
+  void turnSound.play(()=>Boolean(alerts.sound&&view?.connected&&hostActive()&&
+    !$('room').hidden&&lastSoundCue===key&&turnCueKey(view.state,view.uid)===key));
+}
+document.addEventListener('visibilitychange',syncTurnSound);
 function syncTurnCue(s){
   // Use the actually revealed game state: never alert the next player
   // while a previous player's Farkle animation is still being held.
   const key=turnCueKey(s,view.uid);
-  if(!key){resetTurnCue();return;}
+  if(!key){resetVisualCue();return;}
   if(!view.connected||!hostActive()||$('room').hidden)return;
   if(key!==lastTurnCue){
     lastTurnCue=key;clearTurnPulse();
-    if(alerts.sound)turnSound.play();
     if(alerts.visual){pulseStarted=performance.now();pulseTimer=setTimeout(clearTurnPulse,TURN_PULSE_MS);}
   }
   // render() replaces the dice-area node. Resume the same one-shot pulse,
@@ -182,7 +216,7 @@ function syncAlertPreferences(){
 function unlockTurnSound(){if(alerts.sound)turnSound.unlock();}
 document.addEventListener('click',unlockTurnSound,true);
 document.addEventListener('keydown',unlockTurnSound,true);
-$('turn-sound-toggle').addEventListener('change',e=>{alerts.sound=e.target.checked;syncAlertPreferences();if(alerts.sound)turnSound.unlock();});
+$('turn-sound-toggle').addEventListener('change',e=>{alerts.sound=e.target.checked;syncAlertPreferences();if(alerts.sound)turnSound.unlock();else turnSound.stop();});
 $('turn-visual-toggle').addEventListener('change',e=>{alerts.visual=e.target.checked;syncAlertPreferences();if(!alerts.visual)clearTurnPulse();});
 syncAlertPreferences();
 document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
@@ -364,9 +398,14 @@ async function copyInvite(){
 }
 $('invite-button').addEventListener('click',copyInvite);
 function hostActive(){return !view?.online||view.members.some(m=>m.uid===view.host&&m.online);}
-function canSend(){return view?.connected&&hostActive()&&!view.pending&&!busy&&!rollAnimation&&!farkleHold&&view.state.turn?.stage!=='farkled'&&view.state.phase!=='closed'&&(view.uid===view.host||!isSpectator(view.state,view.uid));}
+function canSend(type){
+  const ready=view?.connected&&hostActive()&&!view.pending&&!busy&&view.state.phase!=='closed';
+  if(!ready)return false;
+  if(type==='joinGame')return view.online&&canJoinGame(view.state,view.uid);
+  return !rollAnimation&&!farkleHold&&view.state.turn?.stage!=='farkled'&&(view.uid===view.host||!isSpectator(view.state,view.uid));
+}
 async function send(action){
-  if(!session||!canSend()){toast('Wait for the connection or the previous action.');return;}
+  if(!session||!canSend(action.type)){toast('Wait for the connection or the previous action.');return;}
   busy=true;render();
   try{await session.send(action);}catch(e){toast(e.message||String(e));}
   finally{busy=false;render();}
@@ -422,8 +461,9 @@ function renderSpectators(s){
   if(!spectators.length)return '';
   return '<section class="panel spectator-panel"><div class="section-head"><h3>'+(s.phase==='finished'?'New players for next game':'Spectators')+'</h3><span class="stat-label">'+spectators.length+'</span></div><div class="players">'+spectators.map(p=>{
     const me=p.uid===view.uid;
+    const join=me&&canJoinGame(s,p.uid)?'<div class="away-controls">'+actionButton('Join game','joinGame','quiet away-button',!canSend('joinGame'),'title="Start with zero points and no previous-turn credits"')+'</div>':'';
     return '<div class="player spectator-player">'+avatarMarkup(p.name,me?preferences.avatar:p.avatarColour)+
-      '<div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc([me?'You':'',p.online?'Watching':'Offline','Next game'].filter(Boolean).join(' · '))+'</span></div>'+
+      '<div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc([me?'You':'',p.online?'Watching':'Offline',s.phase==='finished'?'Next game':'Spectator'].filter(Boolean).join(' · '))+'</span>'+join+'</div>'+
       (view.uid===view.host&&p.uid!==view.host?'<button type="button" class="quiet remove-player" data-remove="'+esc(p.uid)+'" '+(!canSend()?'disabled':'')+' title="Kick spectator">Kick</button>':'')+'</div>';
   }).join('')+'</div></section>';
 }
@@ -436,7 +476,7 @@ function sidebar(s){
   return '<aside class="sidebar"><section class="panel"><div class="section-head"><h3>'+(s.phase==='lobby'?'Players':'Scoreboard')+'</h3><span class="stat-label">'+(s.phase==='lobby'?view.members.length+' / '+(view.online?'12':'1'):'Target '+fmt(s.settings.target))+'</span></div>'+renderPlayers(s)+'</section>'+
     renderSpectators(s)+
     (s.phase==='lobby'?'<section class="panel"><h3>Room rules</h3>'+summary(s)+'</section>':
-    '<section class="panel"><h3>Recent turns</h3><div class="history">'+(history.length?history.map(h=>'<div class="history-item"><span>'+esc(h.player)+'</span><strong class="'+(h.kind==='Banked'?'':'bad')+'">'+(h.kind==='Banked'?'+'+fmt(h.points):esc(h.kind)+(h.points<0?' −'+fmt(-h.points):''))+'</strong></div>').join(''):'<p class="muted">No completed turns yet.</p>')+'</div></section>')+
+    '<section class="panel"><h3>Recent turns</h3><div class="history">'+(history.length?history.map(h=>'<div class="history-item"><span>'+esc(h.player)+'</span><strong class="'+(h.kind==='Banked'?'':'bad')+'">'+(h.kind==='Banked'?'+'+fmt(h.points):esc(h.kind==='Farkle'&&h.instantFarkle?'Instant farkle!':h.kind)+(h.points<0?' −'+fmt(-h.points):''))+'</strong></div>').join(''):'<p class="muted">No completed turns yet.</p>')+'</div></section>')+
     '<section class="panel"><div class="section-head"><h3>Scoring reference</h3></div>'+scoreTable(s.settings)+'</section></aside>';
 }
 function lobby(s){
@@ -470,9 +510,9 @@ function playing(s){
   const bankReady=!farkled&&potential>=min&&potential>0&&(!(rolled||selected.length)||scoring!==null);
   const canSteal=s.settings.steal&&!rolled&&!t.points&&!saved.length&&s.previous?.available;
   const risk=farkleRisk(s);
-  const riskWarning=mine&&!player.away&&!rollAnimation&&!farkled&&risk.total>0?
-    '<div class="risk-warning" role="status"><strong>⚠ '+fmt(risk.total)+' points at risk if you Farkle</strong><span>'+
-    [risk.unbanked?fmt(risk.unbanked)+' unbanked turn points':'',risk.penalty?'−'+fmt(risk.penalty)+' from your banked score (third consecutive Farkle)':''].filter(Boolean).join(' · ')+'</span></div>':'';
+  const riskWarning=mine&&!player.away&&!rollAnimation&&!farkled&&(player.farkleStreak||0)>=2&&s.settings.farklePenalty>0?
+    '<div class="risk-warning" role="status"><strong>⚠ '+(risk.total?fmt(risk.total)+' points at risk if you Farkle':'Third consecutive Farkle warning')+'</strong><span>'+
+    [risk.unbanked?fmt(risk.unbanked)+' unbanked turn points':'',risk.penalty?'−'+fmt(risk.penalty)+' from your banked score (third consecutive Farkle'+(risk.penalty<s.settings.farklePenalty?', capped at zero':'')+')':'Your banked score is already zero; the penalty cannot reduce it further.'].filter(Boolean).join(' · ')+'</span></div>':'';
   const final=s.catchupOnly?'Final catch-up turns':s.finalTriggered?'Final turns • '+list(s.finalRemaining).length+' remaining':'';
   const farkle=!rollAnimation&&!farkled&&s.lastRoll?.farkle&&!s.banned?.[s.lastRoll.uid]?'<div class="saved-block"><span class="stat-label">Last Farkle · '+esc(s.lastRoll.name)+'</span><div class="small-dice">'+list(s.lastRoll.dice).map(n=>die(n)).join('')+'</div></div>':'';
   return '<div class="room-layout"><section class="panel game-board"><div class="game-head"><div><h2>'+esc(rollAnimation?(rollAnimation.uid===view.uid?'You are rolling…':rollAnimation.name+' is rolling…'):farkled?(mine?'You Farkled!':(player?.name||'Player')+' Farkled!'):mine?'Your turn':(player?.name||'Player')+'’s turn')+'</h2><p class="muted">'+(final||'Target '+fmt(s.settings.target)+' points')+'</p></div><span class="round-tag">Round '+s.round+'</span></div>'+
@@ -499,6 +539,7 @@ function finished(s){
 }
 function render(){
   if(!view)return;
+  syncTurnSound();
   const s=farkleHold?.state||view.state;s.settings=normalizeSettings(s.settings);
   const spectator=view.online&&isSpectator(s,view.uid);
   $('room-kicker').textContent=view.online?(spectator?'Online room · Spectating':'Online room'):'Offline practice';
@@ -506,9 +547,9 @@ function render(){
   $('connection').classList.toggle('offline',!view.connected||!hostActive());
   $('connection').innerHTML='<i></i>'+(!view.online?'Offline mode':!view.connected?'Reconnecting…':!hostActive()?'Host offline':view.pending||busy?'Syncing…':'Connected');
   $('invite-button').hidden=!view.online;
-  const spectatorNotice=spectator?'<div class="spectator-notice" role="status"><strong>'+(s.phase==='finished'?'You are ready for the next game':'You are spectating this game')+'</strong><span>You can watch and chat. You will be eligible to play when the host starts a new match.</span></div>':'';
+  const spectatorNotice=spectator?'<div class="spectator-notice" role="status"><strong>'+(s.phase==='finished'?'You are ready for the next game':'You are spectating this game')+'</strong><span>'+(s.phase==='playing'&&canJoinGame(s,view.uid)?'Watch and chat, or use Join game next to your name to start with zero points.':'You can watch and chat. You can play when the host starts a new match.')+'</span></div>':'';
   $('room-content').innerHTML=spectatorNotice+(s.phase==='lobby'?lobby(s):s.phase==='playing'?playing(s):s.phase==='finished'?finished(s):'<section class="panel"><h2>Room closed</h2><p class="muted">The host ended the room.</p>'+actionButton('Return home','leave','secondary')+'</section>');
-  renderRules();updateAwayCountdown();renderChat();syncTurnCue(s);
+  renderRules();updateAwayCountdown();renderChat();renderLeaderboard();syncTurnCue(s);
 }
 function updateAwayCountdown(){
   const el=document.querySelector('[data-away-countdown]');

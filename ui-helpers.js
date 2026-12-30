@@ -15,8 +15,14 @@ export function clampPanelPosition(x,y,width,height,viewportWidth,viewportHeight
 export function turnCueKey(state,viewer){
   if(state?.phase!=='playing'||state.current!==viewer||state.turn?.stage==='farkled')return null;
   const player=currentPlayer(state);
-  if(!player||player.away||player.removed)return null;
+  if(!player||player.away||player.removed||state.banned?.[viewer])return null;
   return String(state.gameStartRev??0)+':'+state.turnNo+':'+viewer;
+}
+// Visual animations may be held in a background tab. Never use stale
+// presentation state to authorize a sound for a player who is away.
+export function soundCueKey(actual,displayed,viewer,background){
+  const key=turnCueKey(actual,viewer);
+  return key&&(background||key===turnCueKey(displayed,viewer))?key:null;
 }
 export function contrastCueColour(hex){
   const rgb=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16));

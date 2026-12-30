@@ -197,3 +197,10 @@ input::placeholder,.toggle small,.colour-row small{color:var(--muted)}
 .spectator-notice strong{font-size:.96rem}
 .spectator-notice span{color:var(--muted);line-height:1.4}
 .spectator-player .player-meta{font-size:.76rem}
+
+/* Room-wide match wins, separate from the current game's score. */
+.leaderboard-table{width:100%;margin-top:12px}
+.leaderboard-table th:first-child,.leaderboard-table td:first-child{width:55px;text-align:center}
+.leaderboard-table th:last-child,.leaderboard-table td:last-child{text-align:right;font-variant-numeric:tabular-nums}
+.leaderboard-table td:nth-child(2){overflow-wrap:anywhere;white-space:normal}
+.leaderboard-table tr.leader td{font-weight:750;color:var(--text);background:var(--active-panel)}

@@ -180,31 +180,45 @@ test('authoritative Farkle lock remains for full animation plus one second',()=>
   const next=applyAction(t,{type:'resolveFarkle',rev:t.rev},'a',{host:'a',now:t.turn.resolveAt});
   assert.equal(next.current,'b');assert.equal(next.players[0].farkleStreak,1);
 });
-test('three consecutive Farkles have per-player custom penalty, reset streak, and allow negative score',()=>{
+test('three consecutive Farkles have per-player custom penalty, reset streak, and cap deduction at zero',()=>{
   let s=start({entry:0,farklePenalty:500});
+  s.players[0].score=200;
   for(let i=1;i<=3;i++){
     s=action(s,'roll','a',{},[2,2,3,3,4,6]);
-    assert.equal(s.lastRoll.penalty,i===3?500:0);
+    assert.equal(s.lastRoll.penalty,i===3?200:0);
     s=action(s,'resolveFarkle','a');
-    assert.equal(s.players[0].score,i===3?-500:0);
+    assert.equal(s.players[0].score,i===3?0:200);
     assert.equal(s.players[0].farkleStreak,i===3?0:i);
     for(const id of ['b','c']){s=action(s,'roll',id,{},[1,2,3,4,6,6]);s=action(s,'bank',id,{indices:[0]});}
     assert.equal(s.players[1].farkleStreak,0);
   }
-  assert.equal(s.history.find(h=>h.kind==='Farkle'&&h.points<0).points,-500);
+  assert.equal(s.history.find(h=>h.kind==='Farkle'&&h.points<0).points,-200);
   s=action(s,'roll','a',{},[2,2,3,3,4,6]);s=action(s,'resolveFarkle','a');
   assert.equal(s.players[0].farkleStreak,1);
   s=action(s,'skip','a');s=action(s,'skip','a');
   s=action(s,'roll','a',{},[1,2,3,4,6,6]);s=action(s,'bank','a',{indices:[0]});
   assert.equal(s.players[0].farkleStreak,0);
-  assert.equal(s.players[0].score,-400);
+  assert.equal(s.players[0].score,100);
 });
-test('negative leaders can still win on host end; penalty disabled at zero',()=>{
+test('legacy negative scores are repaired; penalty disabled at zero',()=>{
   let s=start({entry:0,farklePenalty:100});
   s.players[0].score=-50;s.players[1].score=-100;s.players[2].score=-100;
-  s=action(s,'end','a');assert.deepEqual(s.winners,['a']);
+  s=action(s,'end','a');assert.deepEqual(s.winners,['a','b','c']);assert.ok(s.players.every(p=>p.score===0));
   s=start({farklePenalty:0});
   s.players[0].farkleStreak=2;
   s=action(s,'roll','a',{},[2,2,3,3,4,6]);s=action(s,'resolveFarkle','a');
   assert.equal(s.players[0].score,0);
+});
+
+test('third Farkle deducts exactly the affordable amount, including zero, and resets the streak',()=>{
+  for(const [score,deduction] of [[700,500],[500,500],[100,100],[0,0]]){
+    let s=start({entry:0,farklePenalty:500});
+    s.players[0].score=score;s.players[0].farkleStreak=2;
+    s=action(s,'roll','a',{},[2,2,3,3,4,6]);
+    assert.equal(s.lastRoll.penalty,deduction);
+    s=action(s,'resolveFarkle','a');
+    assert.equal(s.players[0].score,score-deduction);
+    assert.equal(s.players[0].farkleStreak,0);
+    assert.equal(s.history[0].points,deduction?-deduction:0);
+  }
 });

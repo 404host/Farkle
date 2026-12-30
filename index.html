@@ -47,6 +47,7 @@
         <div class="room-actions">
           <span id="connection" class="connection"><i></i> Connected</span>
           <button class="secondary compact" id="invite-button">Copy invite link</button>
+          <button type="button" class="secondary compact" id="leaderboard-button" hidden>Leaderboard</button>
           <button type="button" class="secondary compact" id="chat-toggle" aria-controls="chat-panel" aria-expanded="false" hidden>Chat</button>
           <button class="quiet" id="leave-button">Leave</button>
         </div>
@@ -66,6 +67,10 @@
     <div id="message" class="toast" role="status" aria-live="polite" hidden></div>
   </main>
   <footer><span>Farkle<span class="brand-dot">.</span> A game of chance and choice.</span><span>Play with friends • No downloads</span></footer>
+  <dialog id="leaderboard-dialog">
+    <div class="dialog-head"><div><h2>Room leaderboard</h2><p class="muted">Match wins in this room, including rematches.</p></div><button type="button" class="close" data-close="leaderboard-dialog" aria-label="Close">×</button></div>
+    <div id="leaderboard-content"></div>
+  </dialog>
   <dialog id="appearance-dialog">
     <div class="dialog-head"><div><h2>Appearance</h2><p class="muted">Page and game colours are local. Your avatar colour is shared with the room.</p></div><button type="button" class="close" data-close="appearance-dialog" aria-label="Close">×</button></div>
     <div class="colour-row"><div><label for="background-colour">Page background colour</label><small id="background-value"></small></div><input type="color" id="background-colour" value="#142e2a"></div>
@@ -91,7 +96,7 @@
       </div>
       <label for="farklePenalty">Penalty after 3 consecutive Farkles</label>
       <input id="farklePenalty" name="farklePenalty" type="number" min="0" max="10000000" step="1" value="0" required>
-      <p class="fineprint">0 disables the penalty. A successful bank resets a player's streak; the third Farkle deducts the chosen points and resets it.</p>
+      <p class="fineprint">0 disables the penalty. A successful bank resets a player's streak; the third Farkle deducts up to the chosen points (never below zero) and resets it.</p>
       <label for="ending">When the target is reached</label>
       <select id="ending" name="ending"><option value="round">Finish the current round</option><option value="all">Everyone else gets one last turn</option><option value="instant">Win immediately</option></select>
       <label class="toggle"><div><strong>Cumulative scoring</strong><small>Recalculate saved dice within each six-dice hand.</small></div><input type="checkbox" name="cumulative"></label>

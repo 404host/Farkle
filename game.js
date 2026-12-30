@@ -7,7 +7,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 export const ROLL_ANIMATION_MS = 760;
 export const FARKLE_DELAY_MS = ROLL_ANIMATION_MS + 1000;
 export const AWAY_DELAY_MS = 8000;
-export const FIRST_ROLL_DELAY_MS = 10000;
+export const FIRST_ROLL_DELAY_MS = 15000;
 export const FIRST_ROLL_WARNING_MS = 5000;
 export const list = value => Array.isArray(value) ? value.filter(v => v != null) : Object.values(value || {});
 const integer = (v, min, max, fallback) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : fallback;
@@ -88,16 +88,22 @@ export function highlightIndices(dice, settings) {
   return [...found].sort((a,b)=>a-b);
 }
 export function newRoom(settings=DEFAULT_SETTINGS) {
-  return {phase:'lobby', rev:0, settings:normalizeSettings(settings), round:1, turnNo:0, notice:'Waiting for players.', players:[], banned:{}, receipts:{}};
+  return {phase:'lobby', rev:0, settings:normalizeSettings(settings), round:1, turnNo:0, notice:'Waiting for players.', players:[], leaderboard:[], banned:{}, receipts:{}};
 }
 export function turn() {
   return {stage:'ready',dice:[],remaining:6,saved:[],cycle:[],locked:0,points:0,hot:false,stolen:0};
 }
 export const currentPlayer = state => list(state.players).find(p=>p.uid===state.current);
-// The roster is fixed when the host starts a match. Joining the room does not
-// join that match; late members become eligible in the next lobby.
+// Late room members spectate until they explicitly opt into the match.
 export function isSpectator(state,uid){
   return ['playing','finished'].includes(state?.phase)&&!list(state.players).some(p=>p.uid===uid&&!p.removed);
+}
+export function canJoinGame(state,uid){
+  return state?.phase==='playing'&&!state.banned?.[uid]&&
+    !list(state.players).some(p=>p.uid===uid)&&list(state.players).filter(p=>!p.removed).length<12;
+}
+function newPlayer(p){
+  return {uid:p.uid,name:p.name,score:0,entered:false,removed:false,farkleStreak:0,away:false,lostTurns:0,avatarColour:p.avatarColour||'#3c5649'};
 }
 // The committed Farkle already has zero points. Reveal that loss only when
 // the presentation finishes, without delaying the authoritative state.
@@ -107,13 +113,19 @@ export function visibleTurnPoints(state,revealingFarkle=false){
     : Number(state.turn?.points??0);
 }
 export const lostTurns = player => Math.max(0,Number(player?.lostTurns)||0);
+const nonnegativeScore=player=>Math.max(0,Number(player?.score)||0);
+const farkleDeduction=(player,configured,streak)=>streak>=3?Math.min(nonnegativeScore(player),configured):0;
 export function farkleRisk(s){
   const player=currentPlayer(s);
   if(s.phase!=='playing'||!s.turn||s.turn.stage==='farkled'||!player||player.removed){
     return {unbanked:0,penalty:0,total:0};
   }
+  const configured=(player.farkleStreak||0)>=2?normalizeSettings(s.settings).farklePenalty:0;
+  // The warning is reserved for the imminent third-consecutive-Farkle
+  // deduction, not an ordinary risk of losing saved turn points.
+  if(configured<=0)return {unbanked:0,penalty:0,total:0};
+  const penalty=farkleDeduction(player,configured,(player.farkleStreak||0)+1);
   const unbanked=Math.max(0,Number(s.turn.points)||0);
-  const penalty=(player.farkleStreak||0)>=2?normalizeSettings(s.settings).farklePenalty:0;
   return {unbanked,penalty,total:unbanked+penalty};
 }
 function hasPlayed(t){
@@ -156,6 +168,15 @@ function startTurn(s,uid,makeup=false){
 }
 // A final-round game cannot finish while an active player has earned makeup turns.
 function finalCatchup(s){
+  // A spectator joining during final catch-up is still entitled to one
+  // regular (final) turn, not any of the earlier turns they missed.
+  s.finalRemaining=list(s.finalRemaining).filter(uid=>s.players.some(p=>p.uid===uid&&!p.removed));
+  if(s.finalRemaining.length){
+    const next=s.players.find(p=>p.uid===s.finalRemaining[0]);
+    s.catchupOnly=false;startTurn(s,next.uid);
+    s.previous={available:false};s.notice=next.name+' takes their final turn.';
+    return s;
+  }
   const owed=s.players.filter(p=>!p.removed&&lostTurns(p)>0);
   if(!owed.length)return finish(s);
   s.catchupOnly=true;
@@ -185,15 +206,50 @@ export function selectionScore(state, indices) {
   return {points:next-t.points,total:next,selected};
 }
 function requireThat(condition,message) {if(!condition)throw new Error(message);}
-function record(s,player,points,kind) {
-  s.history=[{player:player.name,uid:player.uid,points,kind,round:s.round},...list(s.history)].slice(0,40);
+function record(s,player,points,kind,details={}) {
+  s.history=[{...details,player:player.name,uid:player.uid,points,kind,round:s.round},...list(s.history)].slice(0,40);
+}
+// Room history is keyed by display name rather than anonymous Firebase UID.
+// An array avoids RTDB's restrictions on characters in object keys.
+const nameKey=name=>String(name??'').trim().normalize('NFC').toLowerCase();
+export function roomLeaderboard(state,members=[]){
+  const entries=new Map();
+  for(const entry of list(state.leaderboard)){
+    const key=nameKey(entry?.name);
+    if(key)entries.set(key,{name:String(entry.name),wins:Math.max(0,Math.floor(Number(entry.wins)||0))});
+  }
+  for(const member of list(members)){
+    const key=nameKey(member.name);
+    if(key&&!entries.has(key))entries.set(key,{name:member.name,wins:0});
+  }
+  return [...entries.values()].sort((a,b)=>b.wins-a.wins||(nameKey(a.name)<nameKey(b.name)?-1:nameKey(a.name)>nameKey(b.name)?1:0));
+}
+function creditMatch(s,winners){
+  const board=new Map(roomLeaderboard(s).map(e=>[nameKey(e.name),e]));
+  const names=new Map(winners.map(p=>[nameKey(p.name),p.name]));
+  const previous=new Set(list(s.creditedWins).map(nameKey));
+  for(const key of previous){
+    if(!names.has(key)&&board.has(key))board.get(key).wins=Math.max(0,board.get(key).wins-1);
+  }
+  for(const [key,name] of names){
+    if(!previous.has(key)){
+      const entry=board.get(key)||{name,wins:0};
+      entry.wins++;board.set(key,entry);
+    }
+  }
+  s.leaderboard=roomLeaderboard({leaderboard:[...board.values()].filter(e=>e.wins>0)});
+  // Recomputing a result after a kick adjusts this match's credit, not past wins.
+  s.creditedWins=[...names.values()];
 }
 function finish(s) {
+  const wasPlaying=s.phase==='playing';
   s.phase='finished';
   const active=s.players.filter(p=>!p.removed);
   const high=active.length?Math.max(...active.map(p=>p.score)):0;
-  s.winners=active.filter(p=>p.score===high).map(p=>p.uid);
-  s.notice=active.length===0?'Game ended.':active.filter(p=>p.score===high).map(p=>p.name).join(' & ')+' win'+(s.winners.length===1?'s':'')+' with '+high.toLocaleString('en-US')+' points!';
+  const winners=active.filter(p=>p.score===high);
+  s.winners=winners.map(p=>p.uid);
+  if(wasPlaying||list(s.creditedWins).length)creditMatch(s,winners);
+  s.notice=active.length===0?'Game ended.':winners.map(p=>p.name).join(' & ')+' win'+(s.winners.length===1?'s':'')+' with '+high.toLocaleString('en-US')+' points!';
   s.finalRemaining=[]; s.turn=turn(); return s;
 }
 function advance(s,player,banked,{deferred=false,forceNext=false}={}) {
@@ -235,7 +291,7 @@ function skipAway(s,player,inactive=false){
   if(!played){
     if(!t.makeup)player.lostTurns=lostTurns(player)+1;
     record(s,player,0,inactive?'Timed out':'Away');
-    s.notice=player.name+(inactive?' did not roll in 10 seconds and is now away':' was away')+' — '+lostTurns(player)+' missed turn'+(lostTurns(player)===1?'':'s')+' available.';
+    s.notice=player.name+(inactive?' did not roll in '+FIRST_ROLL_DELAY_MS/1000+' seconds and is now away':' was away')+' — '+lostTurns(player)+' missed turn'+(lostTurns(player)===1?'':'s')+' available.';
     return advance(s,player,false,{deferred:true,forceNext:true});
   }
   // Do not score unsaved dice. Keep only already secured, bankable points.
@@ -273,7 +329,7 @@ function throwDice(s,player,random,now) {
     s.lastRoll.instantFarkle=firstRoll;
     const lost=t.points;
     const streak=(player.farkleStreak||0)+1;
-    const penalty=streak>=3?s.settings.farklePenalty:0;
+    const penalty=farkleDeduction(player,s.settings.farklePenalty,streak);
     s.lastRoll.lostPoints=lost;s.lastRoll.penalty=penalty;s.lastRoll.streak=streak;
     // Keep the failed dice and current player visible until the host resolves.
     t.stage='farkled';t.points=0;t.resolveAt=now+FARKLE_DELAY_MS;
@@ -288,11 +344,12 @@ function throwDice(s,player,random,now) {
 // It is pure except for the injected roll function. Throws instead of applying illegal actions.
 export function applyAction(state, action, actor, context={}) {
   const s=structuredClone(state);
-  s.settings=normalizeSettings(s.settings);s.players=list(s.players);s.banned=s.banned||{};s.receipts=s.receipts||{};
+  s.settings=normalizeSettings(s.settings);s.players=list(s.players).map(p=>({...p,score:nonnegativeScore(p)}));s.banned=s.banned||{};s.receipts=s.receipts||{};
   s.rev=Number(s.rev)||0;
   const host=actor===context.host, type=action.type;
   const now=Number.isFinite(context.now)?context.now:0;
-  const statusAction=type==='away'||type==='back';
+  const joinAction=type==='joinGame';
+  const statusAction=type==='away'||type==='back'||joinAction;
   const diceAction=['roll','save','bank','steal'].includes(type);
   // Status changes don't depend on the dice, but must belong to this game.
   requireThat(action.rev===s.rev||(statusAction&&s.phase==='playing'&&Number.isInteger(s.gameStartRev)&&
@@ -300,11 +357,23 @@ export function applyAction(state, action, actor, context={}) {
     (diceAction&&Number.isInteger(s.gameplayRev)&&Number.isInteger(action.rev)&&
       action.rev>=s.gameplayRev&&action.rev<s.rev),'Game changed. Please try again.');
   requireThat(!s.banned[actor], 'You were removed from the room.');
-  requireThat(host||!isSpectator(s,actor),'You are spectating. You can play in the next game.');
+  requireThat(host||joinAction||!isSpectator(s,actor),'You are spectating. Join the game first.');
   const hostOnly=['settings','start','restart','remove','skip','end','rematch','close','resolveFarkle','skipAway','skipInactive'];
   if(hostOnly.includes(type))requireThat(host,'Only the host can do that.');
   requireThat(s.turn?.stage!=='farkled'||type==='resolveFarkle'||statusAction,'Wait for the Farkle announcement to finish.');
-  if(statusAction){
+  if(joinAction){
+    requireThat(!context.local&&s.phase==='playing','There is no active online game to join.');
+    requireThat(canJoinGame(s,actor),'You are already playing or the game is full.');
+    const member=list(context.members).find(m=>m.uid===actor&&m.online!==false);
+    requireThat(member,'You must be connected to the room to join.');
+    // Appending never changes the current player's seat, dice, score or timer.
+    // No earlier rounds are owed to a voluntary late entrant.
+    s.players.push(newPlayer(member));
+    if(s.finalTriggered){
+      s.finalRemaining=[...list(s.finalRemaining),actor];
+      if(s.catchupOnly&&!s.current)finalCatchup(s);
+    }
+  }else if(statusAction){
     requireThat(s.phase==='playing'&&!context.local,'Away status is only available in multiplayer games.');
     const player=s.players.find(p=>p.uid===actor&&!p.removed);
     requireThat(player,'You are not playing in this game.');
@@ -334,10 +403,10 @@ export function applyAction(state, action, actor, context={}) {
     const player=currentPlayer(s);
     requireThat(player&&!player.removed,'No active player.');
     const streak=(player.farkleStreak||0)+1;
-    const penalty=streak>=3?s.settings.farklePenalty:0;
+    const penalty=farkleDeduction(player,s.settings.farklePenalty,streak);
     player.farkleStreak=streak>=3?0:streak;
-    player.score-=penalty;
-    record(s,player,penalty?-penalty:0,'Farkle');
+    player.score=Math.max(0,player.score-penalty);
+    record(s,player,penalty?-penalty:0,'Farkle',{instantFarkle:s.lastRoll?.instantFarkle===true});
     advance(s,player,false);
   } else if(type==='settings'){
     requireThat(s.phase==='lobby','Rules cannot change once play begins.');
@@ -346,13 +415,13 @@ export function applyAction(state, action, actor, context={}) {
     requireThat(s.phase==='lobby','Game already started.');
     const available=list(context.members).filter(p=>p.online!==false&&!s.banned[p.uid]);
     requireThat(available.length>=(context.local?1:2)&&available.length<=12,'You need 2–12 connected players.');
-    s.players=available.map(p=>({uid:p.uid,name:p.name,score:0,entered:false,removed:false,farkleStreak:0,away:false,lostTurns:0,avatarColour:p.avatarColour||'#3c5649'}));
+    s.players=available.map(newPlayer);
     s.phase='playing';s.gameStartRev=s.rev+1;s.round=1;s.turnNo=1;s.current=s.players[0].uid;s.turn=turn();
     s.history=[];s.finalTriggered=false;s.finalRemaining=[];s.previous={available:false};s.winners=[];
     s.notice=s.players[0].name+' starts the game.';
   } else if(type==='restart'||type==='rematch'){
     requireThat(s.phase!=='lobby','Already in the lobby.');
-    const fresh=newRoom(s.settings);fresh.rev=s.rev+1;fresh.banned=s.banned;fresh.receipts=s.receipts;
+    const fresh=newRoom(s.settings);fresh.rev=s.rev+1;fresh.banned=s.banned;fresh.receipts=s.receipts;fresh.leaderboard=roomLeaderboard(s);
     fresh.notice='Ready for another game.';return fresh;
   } else if(type==='close'){
     s.phase='closed';s.notice='The host closed this room.';

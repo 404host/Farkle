@@ -336,3 +336,29 @@ test('host kick removes member from lobby and scoreboard plus history, preservin
     assert.deepEqual(errors,[]);
   }finally{await third?.leave();await host.leave();await guest.leave();}
 });
+
+test('spectator joinGame flows through the host request queue and room wins synchronize through rematch',async()=>{
+  const {host,guest,join,read,errors}=mockRoom();let late;
+  try{
+    await host.send({type:'settings',settings:{entry:0,target:100,ending:'instant'}});await host.pump();
+    await host.send({type:'start'});await host.pump();
+    late=await join('late','Late player',{avatarColour:'#ff00aa'});
+    const before=read('rooms/CODE1234/state');
+    await late.send({type:'joinGame'});await host.pump();
+    const after=read('rooms/CODE1234/state');
+    assert.equal(after.receipts.late.ok,true);
+    assert.deepEqual(after.players.map(p=>p.uid),['host','guest','late']);
+    assert.equal(after.players[2].score,0);assert.equal(after.players[2].lostTurns,0);
+    assert.deepEqual(after.turn,before.turn);assert.equal(after.gameplayRev,before.gameplayRev);
+    assert.deepEqual(guest.latest.state.players,after.players);
+    await assert.rejects(late.send({type:'joinGame'}),/cannot join/);
+    await late.send({type:'roll'});await host.pump();
+    assert.equal(late.latest.state.receipts.late.ok,false);
+    await host.send({type:'end'});await host.pump();
+    assert.deepEqual(late.latest.state.leaderboard,[{name:'Guest',wins:1},{name:'Host',wins:1},{name:'Late player',wins:1}]);
+    await host.send({type:'rematch'});await host.pump();
+    assert.deepEqual(guest.latest.state.leaderboard,late.latest.state.leaderboard);
+    assert.equal(guest.latest.state.phase,'lobby');
+    assert.deepEqual(errors,[]);
+  }finally{await late?.leave();await guest.leave();await host.leave();}
+});

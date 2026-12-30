@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {newRoom,applyAction,describeTransition} from '../game.js';
-import {turnCueKey,contrastCueColour} from '../ui-helpers.js';
+import {turnCueKey,soundCueKey,contrastCueColour} from '../ui-helpers.js';
 import {TurnSound} from '../turn-sound.js';
 const members=[{uid:'a',name:'Alex',online:true},{uid:'b',name:'Blair',online:true}];
 const step=(s,type,actor=s.current,extra={},dice)=>applyAction(s,{type,rev:s.rev,...extra},actor,{host:'a',members,now:type==='resolveFarkle'?s.turn.resolveAt:1000,roll:dice?()=>dice:undefined});
@@ -38,7 +38,7 @@ test('contrast pulse inverts the table colour, with a fallback for near-neutral 
   assert.notEqual(contrastCueColour('#808080'),'#7f7f7f');
   assert.match(contrastCueColour('#123456'),/^#[a-f0-9]{6}$/);
 });
-test('quiet UI sound only runs after gesture unlock and schedules two bounded beeps',()=>{
+test('quiet UI sound only runs after gesture unlock and schedules two bounded beeps',async()=>{
   const osc=[],gain=[];
   const param=()=>({setValueAtTime(){},exponentialRampToValueAtTime(){}});
   const ctx={state:'suspended',currentTime:5,destination:{},resume(){this.state='running';return Promise.resolve();},
@@ -46,13 +46,13 @@ test('quiet UI sound only runs after gesture unlock and schedules two bounded be
     createGain(){let g={gain:param(),connect(){},disconnect(){}};gain.push(g);return g;}
   };
   const sound=new TurnSound(()=>ctx);
-  assert.equal(sound.play(),false);
-  sound.unlock();assert.equal(sound.play(),true);
+  assert.equal(await sound.play(),false);
+  sound.unlock();assert.equal(await sound.play(),true);
   assert.equal(osc.length,2);assert.equal(gain.length,2);
   assert.ok(osc.every(o=>o.stopped-o.started<.16));
   assert.ok(osc[1].started>osc[0].stopped);
   const unsupported=new TurnSound(()=>null);
-  unsupported.unlock();assert.equal(unsupported.play(),false);
+  unsupported.unlock();assert.equal(await unsupported.play(),false);
 });
 test('first-roll Farkle announces Instant Farkle; later roll and hot-dice Farkles remain ordinary',()=>{
   let s=start(),f=step(s,'roll','a',{},[2,2,3,3,4,6]);
@@ -77,6 +77,7 @@ test('Farkle on an opening steal roll is still Instant Farkle',()=>{
 test('Farkle risk reports saved turn points separately from an impending three-Farkle penalty',async()=>{
   const {farkleRisk}=await import('../game.js');
   let s=start({farklePenalty:500});
+  s.players[0].score=600;
   assert.deepEqual(farkleRisk(s),{unbanked:0,penalty:0,total:0});
   s.players[0].farkleStreak=2;
   assert.deepEqual(farkleRisk(s),{unbanked:0,penalty:500,total:500});
@@ -85,4 +86,71 @@ test('Farkle risk reports saved turn points separately from an impending three-F
   const f=step(s,'roll','a',{},[2,2,3,4,6]);
   assert.deepEqual(farkleRisk(f),{unbanked:0,penalty:0,total:0});
   assert.equal(f.lastRoll.lostPoints,100);assert.equal(f.lastRoll.penalty,500);
+});
+test('Farkle warning stays hidden for ordinary turn points, one Farkle, or a disabled penalty',async()=>{
+  const {farkleRisk}=await import('../game.js');
+  for(const [penalty,streak] of [[500,0],[500,1],[0,2]]){
+    let s=start({farklePenalty:penalty});
+    s.players[0].farkleStreak=streak;
+    s=step(s,'roll','a',{},[1,2,3,4,6,6]);s=step(s,'save','a',{indices:[0]});
+    assert.equal(s.turn.points,100);
+    assert.deepEqual(farkleRisk(s),{unbanked:0,penalty:0,total:0});
+  }
+});
+test('turn history distinguishes an instant Farkle while retaining the penalty and ordinary Farkle type',()=>{
+  let s=start({farklePenalty:500});
+  s.players[0].score=200;s.players[0].farkleStreak=2;
+  s=step(s,'roll','a',{},[2,2,3,3,4,6]);s=step(s,'resolveFarkle','a');
+  assert.equal(s.history[0].kind,'Farkle');
+  assert.equal(s.history[0].instantFarkle,true);
+  assert.equal(s.history[0].points,-200);
+  s=start();
+  s=step(s,'roll','a',{},[1,2,3,4,6,6]);s=step(s,'save','a',{indices:[0]});
+  s=step(s,'roll','a',{},[2,2,3,4,6]);s=step(s,'resolveFarkle','a');
+  assert.equal(s.history[0].instantFarkle,false);
+  assert.equal(s.history[0].kind,'Farkle');
+});
+
+test('background sound uses authoritative turn despite stale animation; away always inhibits it',()=>{
+  const ready=start();
+  const hold=step(ready,'roll','a',{},[2,2,3,3,4,6]);
+  const next=step(hold,'resolveFarkle','a');
+  assert.equal(soundCueKey(hold,ready,'a',true),null);
+  assert.equal(soundCueKey(next,hold,'b',false),null);
+  assert.equal(soundCueKey(next,hold,'b',true),turnCueKey(next,'b'));
+  assert.equal(soundCueKey(next,next,'b',false),turnCueKey(next,'b'));
+  const away=step(next,'away','b');
+  assert.equal(soundCueKey(away,next,'b',true),null);
+  assert.equal(soundCueKey(away,next,'b',false),null);
+});
+test('media element can play a turn cue even when Web Audio is suspended, and guards prevent stale cues',async()=>{
+  const calls=[];
+  const media={currentTime:0,muted:false,play(){calls.push(this.muted?'prime':'chime');return Promise.resolve();},pause(){calls.push('pause');}};
+  const sound=new TurnSound(()=>({state:'suspended',resume(){return Promise.reject(new Error('suspended'));}}),()=>media);
+  assert.equal(await sound.play(),false);
+  sound.unlock();await Promise.resolve();await Promise.resolve();
+  assert.ok(calls.includes('prime'));assert.equal(media.muted,false);
+  assert.equal(await sound.play(()=>false),false);
+  assert.equal(calls.filter(x=>x==='chime').length,0);
+  assert.equal(await sound.play(),true);
+  assert.equal(calls.filter(x=>x==='chime').length,1);
+  sound.stop();assert.equal(calls.at(-1),'pause');
+});
+test('a pending Web Audio resume cannot play a cue after the player goes away',async()=>{
+  let resolveResume,oscillators=0;
+  const ctx={state:'running',resume(){return new Promise(resolve=>{resolveResume=resolve;});},
+    createOscillator(){oscillators++;throw new Error('must not be called');}};
+  const sound=new TurnSound(()=>ctx);
+  sound.unlock();ctx.state='suspended';
+  const pending=sound.play();
+  sound.stop();ctx.state='running';resolveResume();
+  assert.equal(await pending,false);assert.equal(oscillators,0);
+});
+test('capped risk shows actual banked deduction and preserves saved points at zero',async()=>{
+  const {farkleRisk}=await import('../game.js');
+  let s=start({farklePenalty:500});s.players[0].score=80;s.players[0].farkleStreak=2;
+  s=step(s,'roll','a',{},[1,2,3,4,6,6]);s=step(s,'save','a',{indices:[0]});
+  assert.deepEqual(farkleRisk(s),{unbanked:100,penalty:80,total:180});
+  s.players[0].score=0;
+  assert.deepEqual(farkleRisk(s),{unbanked:100,penalty:0,total:100});
 });

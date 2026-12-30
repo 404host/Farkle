@@ -9,30 +9,30 @@ function step(s,type,actor=s.current,now=1000,extra={},dice){
 const start=(settings={})=>step(newRoom({entry:0,...settings}),'start','a',1000);
 const p=(s,uid)=>s.players.find(x=>x.uid===uid);
 const bank=(s,now)=>step(step(s,'roll',s.current,now,{},[1,2,3,4,6,6]),'bank',s.current,now,{indices:[0]});
-test('online first roll starts ten second deadline; warning appears only at five seconds',()=>{
+test('online first roll starts 15-second deadline; warning appears only at five seconds',()=>{
   const s=start();
   assert.equal(firstRollDeadline(s),1000+FIRST_ROLL_DELAY_MS);
-  assert.deepEqual(turnTimeout(s),{type:'skipInactive',deadline:11000});
-  assert.equal(showFirstRollWarning(11000,5999,FIRST_ROLL_WARNING_MS),false);
-  assert.equal(showFirstRollWarning(11000,6000,FIRST_ROLL_WARNING_MS),true);
-  assert.equal(countdownSeconds(11000,6000,10),5);
-  assert.equal(countdownSeconds(11000,10001,10),1);
-  assert.equal(countdownSeconds(11000,11000,10),0);
-  assert.equal(countdownSeconds(11000,13000,10),0);
+  assert.deepEqual(turnTimeout(s),{type:'skipInactive',deadline:16000});
+  assert.equal(showFirstRollWarning(16000,10999,FIRST_ROLL_WARNING_MS),false);
+  assert.equal(showFirstRollWarning(16000,11000,FIRST_ROLL_WARNING_MS),true);
+  assert.equal(countdownSeconds(16000,11000,15),5);
+  assert.equal(countdownSeconds(16000,15001,15),1);
+  assert.equal(countdownSeconds(16000,16000,15),0);
+  assert.equal(countdownSeconds(16000,18000,15),0);
 });
 test('expiry is host-only, marks player away, and earns one missed normal turn',()=>{
   let s=start();
-  assert.throws(()=>step(s,'skipInactive','a',10999),/timer/);
-  assert.throws(()=>step(s,'skipInactive','b',11000),/host/);
-  s=step(s,'skipInactive','a',11000);
+  assert.throws(()=>step(s,'skipInactive','a',15999),/timer/);
+  assert.throws(()=>step(s,'skipInactive','b',16000),/host/);
+  s=step(s,'skipInactive','a',16000);
   assert.equal(s.current,'b');assert.equal(p(s,'a').away,true);
   assert.equal(lostTurns(p(s,'a')),1);assert.equal(p(s,'a').farkleStreak,0);
   assert.equal(s.history[0].kind,'Timed out');
-  assert.equal(firstRollDeadline(s),21000);
+  assert.equal(firstRollDeadline(s),31000);
 });
 test('first valid roll cancels the timer even after dice are saved or hot dice',()=>{
   let s=start();
-  s=step(s,'roll','a',10999,{},[1,2,3,4,5,6]);
+  s=step(s,'roll','a',15999,{},[1,2,3,4,5,6]);
   assert.equal(turnTimeout(s),null);
   assert.throws(()=>step(s,'skipInactive','a',20000),/timer/);
   s=step(s,'save','a',24000,{indices:[0,1,2,3,4,5]});
@@ -40,7 +40,7 @@ test('first valid roll cancels the timer even after dice are saved or hot dice',
   s=step(s,'roll','a',30000,{},[1,2,3,4,6,6]);
   assert.equal(turnTimeout(s),null);
   s=step(s,'bank','a',40000,{indices:[0]});
-  assert.equal(s.current,'b');assert.equal(firstRollDeadline(s),50000);
+  assert.equal(s.current,'b');assert.equal(firstRollDeadline(s),55000);
 });
 test('building on previous bank counts as a first roll and disables timeout',()=>{
   let s=bank(start({steal:true}),2000);
@@ -51,30 +51,30 @@ test('building on previous bank counts as a first roll and disables timeout',()=
 test('other players toggling away/back do not restart the first-roll timer',()=>{
   let s=start();
   s=step(s,'away','b',4000);
-  assert.equal(firstRollDeadline(s),11000);
+  assert.equal(firstRollDeadline(s),16000);
   s=step(s,'back','b',7000);
-  assert.equal(firstRollDeadline(s),11000);
+  assert.equal(firstRollDeadline(s),16000);
 });
-test('manual away keeps eight seconds, and return receives a fresh ten seconds',()=>{
+test('manual away keeps eight seconds, and return receives a fresh 15 seconds',()=>{
   let s=start();
   s=step(s,'away','a',4000);
   assert.equal(firstRollDeadline(s),null);
   assert.equal(awayDeadline(s),4000+AWAY_DELAY_MS);
   s=step(s,'back','a',8000);
-  assert.equal(awayDeadline(s),null);assert.equal(firstRollDeadline(s),18000);
+  assert.equal(awayDeadline(s),null);assert.equal(firstRollDeadline(s),23000);
 });
 test('automatically away uses eight seconds on later turns; returning preserves credit',()=>{
   let s=start();
-  s=step(s,'skipInactive','a',11000);
-  s=bank(s,12000);s=bank(s,13000);
+  s=step(s,'skipInactive','a',16000);
+  s=bank(s,17000);s=bank(s,18000);
   assert.equal(s.current,'a');
-  assert.equal(awayDeadline(s),21000);assert.equal(firstRollDeadline(s),null);
-  s=step(s,'skipAway','a',21000);
+  assert.equal(awayDeadline(s),26000);assert.equal(firstRollDeadline(s),null);
+  s=step(s,'skipAway','a',26000);
   assert.equal(lostTurns(p(s,'a')),2);
-  s=step(s,'back','a',22000);s=bank(s,23000);s=bank(s,24000);
-  assert.equal(s.current,'a');assert.equal(firstRollDeadline(s),34000);
-  s=bank(s,25000);assert.equal(s.turn.makeup,true);assert.equal(firstRollDeadline(s),35000);
-  s=step(s,'skipInactive','a',35000);
+  s=step(s,'back','a',27000);s=bank(s,28000);s=bank(s,29000);
+  assert.equal(s.current,'a');assert.equal(firstRollDeadline(s),44000);
+  s=bank(s,30000);assert.equal(s.turn.makeup,true);assert.equal(firstRollDeadline(s),45000);
+  s=step(s,'skipInactive','a',45000);
   assert.equal(p(s,'a').away,true);assert.equal(lostTurns(p(s,'a')),2);
   assert.equal(s.current,'b');
 });
@@ -83,10 +83,10 @@ test('all players timing out pauses rather than accumulating infinite credits',(
   for(let i=0;i<3;i++)s=step(s,'skipInactive','a',firstRollDeadline(s));
   assert.ok(s.players.every(x=>x.away&&lostTurns(x)===1));
   assert.equal(turnTimeout(s),null);assert.equal(s.current,'a');
-  s=step(s,'back','a',40000);
-  assert.equal(firstRollDeadline(s),50000);
+  s=step(s,'back','a',50000);
+  assert.equal(firstRollDeadline(s),65000);
 });
-test('Farkle reveal has no first-roll timer; next turn gets full ten seconds',()=>{
+test('Farkle reveal has no first-roll timer; next turn gets full 15 seconds',()=>{
   let s=step(start(),'roll','a',9000,{},[2,2,3,3,4,6]);
   assert.equal(turnTimeout(s),null);
   const reveal=s.turn.resolveAt;
