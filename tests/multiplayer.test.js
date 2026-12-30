@@ -24,6 +24,7 @@ function mockRoom(){
   const db={
     ref:(_,path)=>path,child:(path,rel)=>path+'/'+rel,
     get:async path=>({val:()=>read(path)}),
+    onValue:()=>()=>{},
     serverTimestamp:()=>Date.now(),
     update:async(path,values)=>{for(const [k,v] of Object.entries(values))write(path+'/'+k,v);},
     set:async(path,val)=>write(path,val),
@@ -41,7 +42,14 @@ function mockRoom(){
     const client=new OnlineRoom({db,database:{},uid},'CODE1234',()=>{},e=>errors.push(e));
     client.latest=read('rooms/CODE1234');client.connected=true;clients.push(client);
   }
-  return {host:clients[0],guest:clients[1],read,write,errors};
+  async function join(uid,name='Late arrival',options={}){
+    const c=await OnlineRoom.enterWithFirebase({db,database:{},uid},{name,code:'CODE1234',create:false,listener:()=>{},error:e=>errors.push(e),...options});
+    c.latest=read('rooms/CODE1234');c.connected=true;clients.push(c);
+    // Simulate the connection established by the real onValue presence watcher.
+    write('rooms/CODE1234/members/'+uid+'/connections/'+uid+'-test',true);
+    return c;
+  }
+  return {host:clients[0],guest:clients[1],read,write,errors,join};
 }
 test('room codes and configuration detection',()=>{
   assert.equal(cleanCode(' aB 12 '),'AB12');assert.ok(validCode(roomCode()));
@@ -164,4 +172,167 @@ test('chat rules restrict creation to authenticated members, immutable own messa
   assert.match(chat.name['.validate'],/members/);
   assert.equal(chat.$other['.validate'],false);
   assert.match(rules['.write'],/ZNj907JIbrNnNnfzb3vAVMZppPw2/);
+});
+test('host schedules a connected inactive player for automatic away and syncs missed credit',async()=>{
+  const {FIRST_ROLL_DELAY_MS,firstRollDeadline}=await import('../game.js');
+  const {host,guest,write,errors}=mockRoom();
+  try{
+    const s=applyAction(newRoom({entry:0}),{type:'start',rev:0},'host',{host:'host',members:host.members,now:Date.now()-FIRST_ROLL_DELAY_MS+150});
+    write('rooms/CODE1234/state',s);
+    guest.scheduleAway();assert.equal(guest.awayTimer,null);
+    host.scheduleAway();
+    await new Promise(resolve=>setTimeout(resolve,300));
+    assert.equal(guest.latest.state.current,'guest');
+    assert.equal(guest.latest.state.players[0].away,true);
+    assert.equal(guest.latest.state.players[0].lostTurns,1);
+    assert.ok(firstRollDeadline(guest.latest.state)>Date.now());
+    assert.deepEqual(host.latest.state,guest.latest.state);
+    assert.deepEqual(errors,[]);
+  }finally{await host.leave();await guest.leave();}
+});
+test('a roll just before expiry cancels a stale connected timer on every client',async()=>{
+  const {FIRST_ROLL_DELAY_MS,firstRollDeadline}=await import('../game.js');
+  const {host,guest,write,errors}=mockRoom();
+  try{
+    let s=applyAction(newRoom({entry:0}),{type:'start',rev:0},'host',{host:'host',members:host.members,now:Date.now()-FIRST_ROLL_DELAY_MS+150});
+    write('rooms/CODE1234/state',s);host.scheduleAway();
+    const key=s.current+':'+s.turnNo+':'+firstRollDeadline(s);
+    s=applyAction(s,{type:'roll',rev:s.rev},'host',{host:'host',now:Date.now(),roll:()=>[1,2,3,4,6,6]});
+    write('rooms/CODE1234/state',s);host.scheduleAway();
+    await new Promise(resolve=>setTimeout(resolve,220));
+    await host.resolveAway(key);
+    assert.equal(guest.latest.state.current,'host');
+    assert.equal(guest.latest.state.turn.stage,'rolled');
+    assert.equal(guest.latest.state.players[0].away,false);
+    assert.equal(guest.latest.state.players[0].lostTurns,0);
+    assert.deepEqual(errors,[]);
+  }finally{await host.leave();await guest.leave();}
+});
+test('late spectator joins via the real admission path, watches and chats without altering current roster',async()=>{
+  const {isSpectator}=await import('../game.js');
+  const {host,guest,read,write,join,errors}=mockRoom();
+  let late;
+  try{
+    await host.send({type:'start'});await host.pump();
+    const before=read('rooms/CODE1234/state');
+    late=await join('late','Late player',{avatarColour:'#ff00aa'});
+    assert.deepEqual(read('rooms/CODE1234/state'),before);
+    assert.equal(read('rooms/CODE1234/members/late').name,'Late player');
+    assert.equal(host.members.find(m=>m.uid==='late').avatarColour,'#ff00aa');
+    assert.equal(isSpectator(late.latest.state,'late'),true);
+    assert.equal(isSpectator(late.latest.state,'guest'),false);
+    assert.equal(late.latest.state.players.length,2);
+    await late.sendChat('Hello from the sidelines');
+    assert.deepEqual(read('rooms/CODE1234/state'),before);
+    assert.equal(Object.values(read('rooms/CODE1234/chat'))[0].uid,'late');
+    await assert.rejects(late.send({type:'roll'}),/spectating/);
+    await assert.rejects(late.send({type:'away'}),/spectating/);
+    // A forged request is still rejected by the host reducer.
+    write('rooms/CODE1234/requests/late',{id:'forged',type:'bank',rev:before.rev,indices:[0]});
+    await host.pump();
+    assert.equal(host.latest.state.receipts.late.ok,false);
+    assert.match(host.latest.state.receipts.late.message,/spectating/);
+    assert.equal(host.latest.state.rev,before.rev);
+    assert.equal(host.latest.state.current,before.current);
+    assert.deepEqual(host.latest.state.players,before.players);
+    await host.send({type:'rematch'});await host.pump();
+    assert.equal(late.latest.state.phase,'lobby');
+    assert.equal(isSpectator(late.latest.state,'late'),false);
+    await host.send({type:'start'});await host.pump();
+    assert.deepEqual(late.latest.state.players.map(p=>p.uid),['host','guest','late']);
+    assert.equal(late.latest.state.players.find(p=>p.uid==='late').score,0);
+    assert.equal(isSpectator(late.latest.state,'late'),false);
+    assert.deepEqual(errors,[]);
+  }finally{await late?.leave();await host.leave();await guest.leave();}
+});
+test('spectators cannot affect winner selection; joining after end waits in room for next start',async()=>{
+  const {isSpectator}=await import('../game.js');
+  const {host,guest,join,errors}=mockRoom();let late,after;
+  try{
+    await host.send({type:'start'});await host.pump();
+    late=await join('late');
+    await host.send({type:'end'});await host.pump();
+    assert.equal(late.latest.state.phase,'finished');
+    assert.deepEqual(late.latest.state.winners,['host','guest']);
+    after=await join('after','After the game');
+    assert.equal(isSpectator(after.latest.state,'after'),true);
+    await after.sendChat('Ready for the next game');
+    await host.send({type:'rematch'});await host.pump();
+    await host.send({type:'start'});await host.pump();
+    assert.ok(after.latest.state.players.some(p=>p.uid==='after'));
+    assert.ok(after.latest.state.players.some(p=>p.uid==='late'));
+    assert.deepEqual(errors,[]);
+  }finally{await after?.leave();await late?.leave();await host.leave();await guest.leave();}
+});
+test('active existing player rejoining preserves roster and is not classified as spectator',async()=>{
+  const {isSpectator}=await import('../game.js');
+  const {host,guest,join,read}=mockRoom();let rejoin;
+  try{
+    await host.send({type:'start'});await host.pump();
+    const before=read('rooms/CODE1234/state');
+    rejoin=await join('guest','Different name');
+    assert.equal(isSpectator(rejoin.latest.state,'guest'),false);
+    assert.deepEqual(rejoin.latest.state,before);
+    assert.equal(read('rooms/CODE1234/members/guest').name,'Guest');
+  }finally{await rejoin?.leave();await host.leave();await guest.leave();}
+});
+test('host can remove spectator; banned, closed and full rooms reject new joins',async()=>{
+  const {host,guest,join,read,write}=mockRoom();let late;
+  try{
+    await host.send({type:'start'});await host.pump();
+    late=await join('late');await host.send({type:'remove',target:'late'});await host.pump();
+    assert.equal(host.latest.state.banned.late,true);
+    assert.equal(host.latest.state.players.length,2);
+    assert.equal(host.latest.state.current,'host');
+    await assert.rejects(join('late'),/removed/);
+    await assert.rejects(late.sendChat('cannot send'),/cannot chat/);
+    for(let i=0;i<10;i++)write('rooms/CODE1234/members/p'+i,{name:'Player '+i,joinedAt:i+10});
+    await assert.rejects(join('overflow'),/full/);
+    await host.send({type:'close'});await host.pump();
+    await assert.rejects(join('closed'),/closed/);
+    assert.equal(read('rooms/CODE1234/members/closed'),null);
+  }finally{await late?.leave();await host.leave();await guest.leave();}
+});
+test('Firebase member write rule allows own new member in playing and finished but retains bans and host-only state',()=>{
+  const rules=JSON.parse(readFileSync(new URL('../database.rules.json',import.meta.url),'utf8')).rules.rooms.$code;
+  const join=rules.members.$uid['.write'];
+  assert.match(join,/auth.uid === \$uid/);
+  for(const phase of ['lobby','playing','finished'])assert.ok(join.includes("state/phase').val() === '"+phase+"'"));
+  assert.match(join,/!root.*state\/banned/);
+  assert.ok(!join.includes("state/phase').val() === 'closed'"));
+  assert.match(rules.state['.write'],/meta\/host/);
+  assert.match(rules.chat.$message['.write'],/members.*auth.uid/);
+  assert.match(rules['.write'],/ZNj907JIbrNnNnfzb3vAVMZppPw2/);
+});
+test('host kick removes member from lobby and scoreboard plus history, preserving bans in rematch',async()=>{
+  const {host,guest,join,read,write,errors}=mockRoom();
+  let third;
+  try{
+    third=await join('third','Third player');
+    await host.send({type:'start'});await host.pump();
+    let s=host.latest.state;
+    const reduce=(type,actor,extra={},dice)=>applyAction(s,{type,rev:s.rev,...extra},actor,{host:'host',members:host.members,now:Date.now(),roll:dice?()=>dice:undefined});
+    // A standard straight makes the guest a scoring player.
+    s=reduce('skip','host');
+    s=reduce('roll','guest',{},[1,2,3,4,5,6]);
+    s=reduce('bank','guest',{indices:[0,1,2,3,4,5]});
+    write('rooms/CODE1234/state',s);
+    assert.equal(s.players.find(p=>p.uid==='guest').score,1500);
+    assert.ok(s.history.some(h=>h.uid==='guest'));
+    await host.send({type:'remove',target:'guest'});await host.pump();
+    const after=read('rooms/CODE1234/state');
+    assert.equal(after.banned.guest,true);
+    assert.equal(host.members.some(m=>m.uid==='guest'),false);
+    assert.equal(third.members.some(m=>m.uid==='guest'),false);
+    assert.ok(!after.players.some(p=>p.uid==='guest'));
+    assert.ok(!after.history.some(h=>h.uid==='guest'));
+    assert.equal(after.current,'third');
+    await assert.rejects(guest.sendChat('not allowed'),/cannot chat/);
+    await host.send({type:'rematch'});await host.pump();
+    assert.equal(host.latest.state.phase,'lobby');
+    assert.equal(host.members.some(m=>m.uid==='guest'),false);
+    await host.send({type:'start'});await host.pump();
+    assert.deepEqual(host.latest.state.players.map(p=>p.uid),['host','third']);
+    assert.deepEqual(errors,[]);
+  }finally{await third?.leave();await host.leave();await guest.leave();}
 });

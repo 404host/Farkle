@@ -167,3 +167,33 @@ input::placeholder,.toggle small,.colour-row small{color:var(--muted)}
 .chat-error{font-size:.78rem;color:var(--bad-text);overflow-wrap:anywhere}
 .chat-error:empty{display:none}
 @media(max-width:550px){.chat-panel{right:10px;bottom:10px;width:calc(100vw - 20px);padding:13px;max-height:70dvh}.chat-log{height:210px}.room-actions{flex-wrap:wrap}}
+
+/* The five-second warning uses the existing theme and stays hidden until due. */
+.first-roll-warning{border-style:solid;border-color:var(--accent)}
+.chat-head{cursor:grab;touch-action:none;user-select:none;justify-content:flex-start}
+.chat-head.dragging{cursor:grabbing}
+.chat-head:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:6px}
+.chat-grip{color:var(--muted);font-size:1.55rem;line-height:1}
+.chat-head h3{flex:1}
+.chat-panel{width:min(350px,calc(100vw - 32px));max-height:min(420px,60dvh)}
+.chat-log{height:210px;min-height:70px;flex-shrink:1}
+.chat-head,.chat-form,.chat-error{flex-shrink:0}
+@media(max-width:550px){.chat-panel{width:calc(100vw - 20px);max-height:45dvh}.chat-log{height:125px;min-height:50px}}
+
+.notification-heading{margin:8px 0 0}
+/* A single smooth contrast pulse, never a repeated strobe. */
+.table-field.turn-pulse{animation:own-turn-pulse 1000ms ease-in-out both;outline:3px solid var(--turn-cue);outline-offset:3px}
+@keyframes own-turn-pulse{
+  0%,100%{background-color:var(--surface);color:var(--surface-text)}
+  40%,55%{background-color:var(--turn-cue);color:var(--turn-cue-text)}
+}
+@media(prefers-reduced-motion:reduce){
+  .table-field.turn-pulse{animation:none!important;outline:3px solid var(--turn-cue);outline-offset:3px}
+}
+.risk-warning{display:grid;gap:4px;padding:10px 12px;border:1px solid var(--bad-text);border-radius:11px;background:var(--panel-inset);color:var(--bad-text);font-size:.84rem;line-height:1.35}
+.risk-warning strong{font-size:.9rem}
+.risk-warning span{color:var(--text);overflow-wrap:anywhere}
+.spectator-notice{display:grid;gap:4px;padding:13px 15px;margin-bottom:14px;background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:12px;color:var(--text);font-size:.88rem}
+.spectator-notice strong{font-size:.96rem}
+.spectator-notice span{color:var(--muted);line-height:1.4}
+.spectator-player .player-meta{font-size:.76rem}

@@ -53,7 +53,7 @@
       </div>
       <div id="room-content"></div>
       <section id="chat-panel" class="panel chat-panel" aria-label="Room chat" hidden>
-        <div class="chat-head"><h3>Room chat</h3><button type="button" class="quiet chat-close" id="chat-close" aria-label="Close chat">×</button></div>
+        <div class="chat-head" id="chat-drag-handle" tabindex="0" aria-label="Move chat window with arrow keys" title="Drag to move chat, or use the arrow keys"><span class="chat-grip" aria-hidden="true">⠿</span><h3>Room chat</h3><button type="button" class="quiet chat-close" id="chat-close" aria-label="Close chat" title="Close chat">×</button></div>
         <div id="chat-log" class="chat-log" role="log" aria-live="polite" aria-label="Chat messages"></div>
         <form id="chat-form" class="chat-form">
           <input id="chat-input" aria-label="Chat message" maxlength="500" autocomplete="off" placeholder="Type a message…">
@@ -75,6 +75,9 @@
     <div class="colour-row"><div><label for="avatar-colour">Profile picture colour</label><small id="avatar-value"></small></div><input type="color" id="avatar-colour" value="#3c5649"></div>
     <div class="colour-row"><div><label for="accent-colour">Accent colour</label><small id="accent-value"></small></div><input type="color" id="accent-colour" value="#b1ed89"></div>
     <div class="preview-strip" id="colour-preview"></div>
+    <h3 class="notification-heading">Turn alerts</h3>
+    <label class="toggle"><div><strong>Turn sound</strong><small>Play a short chime when your turn starts.</small></div><input type="checkbox" id="turn-sound-toggle" checked></label>
+    <label class="toggle"><div><strong>Visual turn signal</strong><small>Briefly highlight your dice area when it is your turn.</small></div><input type="checkbox" id="turn-visual-toggle" checked></label>
     <button class="secondary" id="reset-colours">Reset colours</button>
   </dialog>
   <dialog id="settings-dialog">

@@ -7,6 +7,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
 export const ROLL_ANIMATION_MS = 760;
 export const FARKLE_DELAY_MS = ROLL_ANIMATION_MS + 1000;
 export const AWAY_DELAY_MS = 8000;
+export const FIRST_ROLL_DELAY_MS = 10000;
+export const FIRST_ROLL_WARNING_MS = 5000;
 export const list = value => Array.isArray(value) ? value.filter(v => v != null) : Object.values(value || {});
 const integer = (v, min, max, fallback) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : fallback;
 export function normalizeSettings(s = {}) {
@@ -92,6 +94,11 @@ export function turn() {
   return {stage:'ready',dice:[],remaining:6,saved:[],cycle:[],locked:0,points:0,hot:false,stolen:0};
 }
 export const currentPlayer = state => list(state.players).find(p=>p.uid===state.current);
+// The roster is fixed when the host starts a match. Joining the room does not
+// join that match; late members become eligible in the next lobby.
+export function isSpectator(state,uid){
+  return ['playing','finished'].includes(state?.phase)&&!list(state.players).some(p=>p.uid===uid&&!p.removed);
+}
 // The committed Farkle already has zero points. Reveal that loss only when
 // the presentation finishes, without delaying the authoritative state.
 export function visibleTurnPoints(state,revealingFarkle=false){
@@ -100,6 +107,29 @@ export function visibleTurnPoints(state,revealingFarkle=false){
     : Number(state.turn?.points??0);
 }
 export const lostTurns = player => Math.max(0,Number(player?.lostTurns)||0);
+export function farkleRisk(s){
+  const player=currentPlayer(s);
+  if(s.phase!=='playing'||!s.turn||s.turn.stage==='farkled'||!player||player.removed){
+    return {unbanked:0,penalty:0,total:0};
+  }
+  const unbanked=Math.max(0,Number(s.turn.points)||0);
+  const penalty=(player.farkleStreak||0)>=2?normalizeSettings(s.settings).farklePenalty:0;
+  return {unbanked,penalty,total:unbanked+penalty};
+}
+function hasPlayed(t){
+  return Boolean(t&&(t.played===true||t.stage!=='ready'||t.points>0||list(t.saved).length>0||list(t.dice).length>0||t.hot));
+}
+function canTimeFirstRoll(s){
+  const player=currentPlayer(s);
+  return s.phase==='playing'&&Boolean(s.turn)&&player&&!player.removed&&!player.away&&!hasPlayed(s.turn);
+}
+export function firstRollDeadline(s){
+  return canTimeFirstRoll(s)&&Number.isFinite(s.turn.firstRollDeadline)?s.turn.firstRollDeadline:null;
+}
+export function turnTimeout(s){
+  const away=awayDeadline(s),first=firstRollDeadline(s);
+  return away!==null?{type:'skipAway',deadline:away}:first!==null?{type:'skipInactive',deadline:first}:null;
+}
 export function awayDeadline(state){
   const player=currentPlayer(state);
   return state.phase==='playing'&&state.turn?.stage!=='farkled'&&player?.away&&!player.removed&&
@@ -113,6 +143,12 @@ function refreshAwayDeadline(s,now){
      s.players.some(p=>!p.removed&&!p.away)){
     if(!Number.isFinite(s.turn.awayDeadline))s.turn.awayDeadline=now+AWAY_DELAY_MS;
   }else delete s.turn.awayDeadline;
+}
+function refreshFirstRollDeadline(s,now,local){
+  if(!s.turn)return;
+  if(!local&&canTimeFirstRoll(s)){
+    if(!Number.isFinite(s.turn.firstRollDeadline))s.turn.firstRollDeadline=now+FIRST_ROLL_DELAY_MS;
+  }else delete s.turn.firstRollDeadline;
 }
 function startTurn(s,uid,makeup=false){
   s.current=uid;s.turnNo++;s.turn=turn();
@@ -191,15 +227,15 @@ function advance(s,player,banked,{deferred=false,forceNext=false}={}) {
   if(players.findIndex(p=>p.uid===next)<=i)s.round++;
   startTurn(s,next);return s;
 }
-function skipAway(s,player){
+function skipAway(s,player,inactive=false){
   const t=s.turn;
   // A roll already seen is never eligible for a free replacement turn.
-  const played=t.played===true||t.stage!=='ready'||t.points>0||list(t.saved).length>0||list(t.dice).length>0||t.hot;
+  const played=hasPlayed(t);
   s.previous={available:false};
   if(!played){
     if(!t.makeup)player.lostTurns=lostTurns(player)+1;
-    record(s,player,0,'Away');
-    s.notice=player.name+' was away — '+lostTurns(player)+' missed turn'+(lostTurns(player)===1?'':'s')+' available.';
+    record(s,player,0,inactive?'Timed out':'Away');
+    s.notice=player.name+(inactive?' did not roll in 10 seconds and is now away':' was away')+' — '+lostTurns(player)+' missed turn'+(lostTurns(player)===1?'':'s')+' available.';
     return advance(s,player,false,{deferred:true,forceNext:true});
   }
   // Do not score unsaved dice. Keep only already secured, bankable points.
@@ -227,12 +263,14 @@ function save(s,indices) {
 function throwDice(s,player,random,now) {
   const t=s.turn;
   requireThat(t.stage==='ready','Save scoring dice before rolling again.');
+  const firstRoll=t.played!==true&&!list(t.saved).length&&!list(t.dice).length&&!t.hot;
   const dice=random(t.remaining);
   requireThat(Array.isArray(dice)&&dice.length===t.remaining&&countDice(dice)!==null,'Invalid dice roll.');
   t.dice=dice;t.hot=false;t.stage='rolled';t.played=true;
   s.lastRoll={uid:player.uid,name:player.name,dice,farkle:false,rollRev:s.rev+1,lostPoints:0};
   if(!highlightIndices(dice,s.settings).length){
     s.lastRoll.farkle=true;
+    s.lastRoll.instantFarkle=firstRoll;
     const lost=t.points;
     const streak=(player.farkleStreak||0)+1;
     const penalty=streak>=3?s.settings.farklePenalty:0;
@@ -240,7 +278,7 @@ function throwDice(s,player,random,now) {
     // Keep the failed dice and current player visible until the host resolves.
     t.stage='farkled';t.points=0;t.resolveAt=now+FARKLE_DELAY_MS;
     s.previous={available:false};
-    s.notice=player.name+' Farkled'+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+(penalty?' — '+penalty.toLocaleString('en-US')+' point three-Farkle penalty':'')+'.';
+    s.notice=player.name+(firstRoll?' rolled an Instant Farkle':' Farkled')+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+(penalty?' — '+penalty.toLocaleString('en-US')+' point three-Farkle penalty':'')+'.';
     return s;
   }
   s.notice=player.name+' rolled '+dice.join(', ')+'.';
@@ -262,7 +300,8 @@ export function applyAction(state, action, actor, context={}) {
     (diceAction&&Number.isInteger(s.gameplayRev)&&Number.isInteger(action.rev)&&
       action.rev>=s.gameplayRev&&action.rev<s.rev),'Game changed. Please try again.');
   requireThat(!s.banned[actor], 'You were removed from the room.');
-  const hostOnly=['settings','start','restart','remove','skip','end','rematch','close','resolveFarkle','skipAway'];
+  requireThat(host||!isSpectator(s,actor),'You are spectating. You can play in the next game.');
+  const hostOnly=['settings','start','restart','remove','skip','end','rematch','close','resolveFarkle','skipAway','skipInactive'];
   if(hostOnly.includes(type))requireThat(host,'Only the host can do that.');
   requireThat(s.turn?.stage!=='farkled'||type==='resolveFarkle'||statusAction,'Wait for the Farkle announcement to finish.');
   if(statusAction){
@@ -278,6 +317,13 @@ export function applyAction(state, action, actor, context={}) {
       if(s.catchupOnly&&!s.current&&lostTurns(player)>0)finalCatchup(s);
     }
     // Preserve the current dice and game notice while another player is acting.
+  }else if(type==='skipInactive'){
+    const deadline=firstRollDeadline(s);
+    requireThat(!context.local&&deadline!==null&&now>=deadline,'The first-roll timer has not expired.');
+    const player=currentPlayer(s);
+    // Auto-away earns the same credit as a manually declared, untouched away turn.
+    player.away=true;
+    skipAway(s,player,true);
   }else if(type==='skipAway'){
     const deadline=awayDeadline(s);
     requireThat(deadline!==null&&now>=deadline,'The away timer has not expired.');
@@ -312,18 +358,33 @@ export function applyAction(state, action, actor, context={}) {
     s.phase='closed';s.notice='The host closed this room.';
   } else if(type==='remove'){
     const target=String(action.target||'');
-    requireThat(target && target!==context.host && list(context.members).some(m=>m.uid===target),'Cannot remove that player.');
+    const member=list(context.members).find(m=>m.uid===target);
+    requireThat(target&&target!==context.host&&member&&!s.banned[target],'Cannot kick that player.');
     s.banned[target]=true;
     const player=s.players.find(p=>p.uid===target);
+    const newest=list(s.history)[0];
+    if(s.previous?.available&&(s.previous.uid===target||(!s.previous.uid&&newest?.uid===target&&newest.kind==='Banked')))s.previous={available:false};
+    s.history=list(s.history).filter(h=>h.uid!==target);
+    if(s.lastRoll?.uid===target)delete s.lastRoll;
+    delete s.receipts[target];
+    s.notice=member.name+' was kicked.';
     if(s.phase==='playing'&&player&&!player.removed){
-      player.removed=true;s.notice=player.name+' was removed.';
+      // Temporarily retain the old seat so advance() can find the correct
+      // next player and update round/final-turn order before purging it.
+      player.removed=true;
       if(s.current===target){s.previous={available:false};advance(s,player,false);}
       else{
         s.finalRemaining=list(s.finalRemaining).filter(id=>id!==target);
         if(s.players.filter(p=>!p.removed).length<=1)finish(s);
         else if(s.catchupOnly&&!s.current)finalCatchup(s);
       }
-    } else s.notice='Player removed.';
+    }
+    // The kicked member is no longer a scoring participant. Keep only the
+    // room-local ban; remove their score, earned turns, and recent history.
+    s.players=s.players.filter(p=>p.uid!==target);
+    s.finalRemaining=list(s.finalRemaining).filter(id=>id!==target);
+    if(s.current===target)delete s.current;
+    if(s.phase==='finished'&&player)finish(s);
   } else if(type==='end'){
     requireThat(s.phase==='playing','No active game.');
     finish(s);
@@ -332,8 +393,16 @@ export function applyAction(state, action, actor, context={}) {
     const player=currentPlayer(s);
     requireThat(player&&!player.removed,'No active player.');
     if(type==='skip'){
+      // A host skip is an intentional deferral, unlike a Farkle. Even a
+      // partly played regular turn receives a makeup credit; no extra
+      // credit is minted for an already-earned makeup turn.
+      if(!s.turn.makeup)player.lostTurns=lostTurns(player)+1;
       record(s,player,0,'Skipped');s.previous={available:false};
-      s.notice=player.name+' was skipped.';advance(s,player,false,{forceNext:true});
+      s.notice=player.name+' was skipped by the host — '+lostTurns(player)+' missed turn'+(lostTurns(player)===1?'':'s')+' saved.';
+      // During final turns, avoid immediately selecting the skipped player
+      // again from the makeup queue. They can explicitly return when ready.
+      if(s.finalTriggered)player.away=true;
+      advance(s,player,false,{deferred:true,forceNext:true});
     }else{
       requireThat(actor===s.current,'It is not your turn.');
       requireThat(!player.away,'Mark yourself back before playing.');
@@ -351,13 +420,14 @@ export function applyAction(state, action, actor, context={}) {
         requireThat(t.stage==='ready'&&t.points>0&&t.points>=bankMinimum(s,player),'Not enough turn points to bank.');
         player.score+=t.points;player.entered=true;player.farkleStreak=0;
         record(s,player,t.points,'Banked');
-        s.previous={available:t.remaining>0&&t.remaining<6,remaining:t.remaining,points:t.points};
+        s.previous={available:t.remaining>0&&t.remaining<6,remaining:t.remaining,points:t.points,uid:player.uid};
         s.notice=player.name+' banked '+t.points.toLocaleString('en-US')+' points.';
         advance(s,player,true);
       }else throw new Error('Unknown action.');
     }
   }
   refreshAwayDeadline(s,now);
+  refreshFirstRollDeadline(s,now,context.local);
   s.rev++;
   s.gameplayRev=!statusAction||s.turnNo!==state.turnNo?s.rev:(state.gameplayRev??state.rev);
   return s;
@@ -385,7 +455,7 @@ export function describeTransition(previous,next,viewer) {
       if(incoming.farkle){
         const lost=Number(incoming.lostPoints??previous.turn?.points??0);
         const subject=incoming.uid===viewer?'You':incoming.name;
-        events.notices.push({kind:'farkle',title:'FARKLE!',body:subject+' rolled no scoring dice. '+(lost>0?lost.toLocaleString('en-US')+' unbanked points lost.':'Turn ended.')+(incoming.penalty?' Third consecutive Farkle: −'+incoming.penalty.toLocaleString('en-US')+' points.':'')});
+        events.notices.push({kind:'farkle',title:incoming.instantFarkle?'INSTANT FARKLE!':'FARKLE!',body:subject+' rolled no scoring dice'+(incoming.instantFarkle?' on the first roll':'')+'. '+(lost>0?lost.toLocaleString('en-US')+' unbanked points lost.':'Turn ended.')+(incoming.penalty?' Third consecutive Farkle: −'+incoming.penalty.toLocaleString('en-US')+' points.':'')});
       }
     }
   }

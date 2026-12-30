@@ -1,5 +1,5 @@
 import { firebaseConfig } from './firebase-config.js';
-import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS, awayDeadline } from './game.js';
+import { newRoom, applyAction, secureRoll, list, FARKLE_DELAY_MS, turnTimeout, isSpectator } from './game.js';
 const SDK='https://www.gstatic.com/firebasejs/13.5.1/';
 let firebase;
 export const configured = () => Boolean(firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId && firebaseConfig.databaseURL);
@@ -39,8 +39,11 @@ export class OnlineRoom {
     this.latest=null;this.connected=false;this.closed=false;this.running=false;
     this.unsubs=[];this.pending=false;this.farkleTimer=null;this.farkleKey=null;this.resolvingFarkle=false;this.awayTimer=null;this.awayKey=null;this.resolvingAway=false;this.trimmingChat=false;
   }
-  static async enter({name,code,create,listener,error,avatarColour}){
-    const fb=await connectFirebase(), normalized=cleanName(name);
+  static async enter(options){
+    return OnlineRoom.enterWithFirebase(await connectFirebase(),options);
+  }
+  static async enterWithFirebase(fb,{name,code,create,listener,error,avatarColour}){
+    const normalized=cleanName(name);
     if(!normalized)throw new Error('Enter a player name.');
     code=cleanCode(code)||(create?roomCode():'');
     if(!validCode(code))throw new Error('Enter a room code of 4–16 letters or numbers.');
@@ -54,13 +57,12 @@ export class OnlineRoom {
         members:{[fb.uid]:{name:normalized,joinedAt:db.serverTimestamp(),avatarColour}},
         activity:{version:1,lastSeen:db.serverTimestamp()},state:newRoom()});
     }else{
-      if(!existing||existing.state?.phase==='closed')throw new Error('Room not found or already closed. Check the code.');
+      if(!existing||!['lobby','playing','finished'].includes(existing.state?.phase))throw new Error('Room not found or already closed. Check the code.');
       if(existing.state?.banned?.[fb.uid])throw new Error('You have been removed from this room.');
       const member=existing.members?.[fb.uid];
       if(!member){
-        if(existing.state?.phase!=='lobby')throw new Error('The game has already started. Ask the host for a rematch.');
         const count=Object.keys(existing.members||{}).filter(id=>!existing.state?.banned?.[id]).length;
-        if(count>=12)throw new Error('This room is full (12 players).');
+        if(count>=12)throw new Error('This room is full (12 members, including spectators).');
         await db.set(room.child('members/'+fb.uid),{name:normalized,joinedAt:db.serverTimestamp(),avatarColour});
       }
       await db.update(room.base,{['members/'+fb.uid+'/avatarColour']:avatarColour,'activity/version':1,'activity/lastSeen':db.serverTimestamp()});
@@ -155,7 +157,7 @@ export class OnlineRoom {
     finally{this.resolvingFarkle=false;this.scheduleFarkle();}
   }
   scheduleAway(retryDelay=0){
-    const state=this.latest?.state,deadline=state?awayDeadline(state):null;
+    const state=this.latest?.state,deadline=state?turnTimeout(state)?.deadline??null:null;
     if(this.closed||!this.connected||this.host!==this.uid||deadline===null){
       clearTimeout(this.awayTimer);this.awayTimer=null;this.awayKey=null;return;
     }
@@ -177,17 +179,18 @@ export class OnlineRoom {
     try{
       await this.fb.db.runTransaction(this.child('state'),current=>{
         if(!current)return;
-        const deadline=awayDeadline(current);
-        if(deadline===null||now<deadline||key!==current.current+':'+current.turnNo+':'+deadline)return;
-        return applyAction(current,{type:'skipAway',rev:current.rev},this.uid,{host:this.uid,now,members:this.members});
+        const timer=turnTimeout(current);
+        if(!timer||now<timer.deadline||key!==current.current+':'+current.turnNo+':'+timer.deadline)return;
+        return applyAction(current,{type:timer.type,rev:current.rev},this.uid,{host:this.uid,now,members:this.members});
       },{applyLocally:false});
-    }catch(e){failed=true;if(!this.closed&&this.connected)this.error('Away timer sync: '+e.message);}
+    }catch(e){failed=true;if(!this.closed&&this.connected)this.error('Turn timer sync: '+e.message);}
     finally{this.resolvingAway=false;this.scheduleAway(failed?2000:0);}
   }
   async send(action){
     if(this.closed||!this.connected)throw new Error('Connection lost. Wait for reconnection.');
     if(this.pending||this.latest?.requests?.[this.uid])throw new Error('Your previous action is still processing.');
     if(!this.latest?.state||this.latest.state.banned?.[this.uid])throw new Error('You cannot act in this room.');
+    if(this.uid!==this.host&&isSpectator(this.latest.state,this.uid))throw new Error('You are spectating. You can play in the next game.');
     this.pending=true;this.emit();
     try{
       const payload={...action,rev:this.latest.state.rev,id:crypto.randomUUID()};

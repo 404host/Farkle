@@ -12,7 +12,7 @@
         },
         "members": {
           "$uid": {
-            ".write": "auth != null && auth.uid === $uid && root.child('rooms').child($code).child('meta').exists() && (data.exists() || (root.child('rooms').child($code).child('state/phase').val() === 'lobby' && !root.child('rooms').child($code).child('state/banned').child($uid).exists())) && newData.exists()",
+            ".write": "auth != null && auth.uid === $uid && root.child('rooms').child($code).child('meta').exists() && (data.exists() || ((root.child('rooms').child($code).child('state/phase').val() === 'lobby' || root.child('rooms').child($code).child('state/phase').val() === 'playing' || root.child('rooms').child($code).child('state/phase').val() === 'finished') && !root.child('rooms').child($code).child('state/banned').child($uid).exists())) && newData.exists()",
             ".validate": "newData.hasChildren(['name','joinedAt']) && newData.child('name').isString() && newData.child('name').val().length > 0 && newData.child('name').val().length <= 24 && newData.child('joinedAt').isNumber() && (!data.exists() || (newData.child('joinedAt').val() === data.child('joinedAt').val() && newData.child('name').val() === data.child('name').val()))",
             "name": {},
             "joinedAt": {},

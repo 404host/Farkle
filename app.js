@@ -1,5 +1,7 @@
-import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS,awayDeadline,lostTurns,visibleTurnPoints } from './game.js';
+import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS,awayDeadline,firstRollDeadline,FIRST_ROLL_DELAY_MS,FIRST_ROLL_WARNING_MS,lostTurns,visibleTurnPoints,farkleRisk,isSpectator } from './game.js';
 import { OnlineRoom,LocalRoom,configured,roomCode,cleanCode,cleanName } from './multiplayer.js';
+import { countdownSeconds,showFirstRollWarning,clampPanelPosition,turnCueKey,contrastCueColour } from './ui-helpers.js';
+import { TurnSound } from './turn-sound.js';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=v=>Number(v||0).toLocaleString('en-US');
@@ -11,9 +13,16 @@ const defaults={background:'#142e2a',window:'#1a2826',dice:'#f7eedc',highlight:'
 const colourPattern=/^#[0-9a-f]{6}$/i;
 let preferences={...defaults,...storage.read('farkle.appearance',{})};
 for(const k of Object.keys(defaults))if(!colourPattern.test(preferences[k]))preferences[k]=defaults[k];
+let alerts={sound:true,visual:true,...storage.read('farkle.turnAlerts',{})};
+alerts={sound:alerts.sound!==false,visual:alerts.visual!==false};
+const turnSound=new TurnSound(()=>{const Audio=window.AudioContext||window.webkitAudioContext;return Audio?new Audio():null;});
+const TURN_PULSE_MS=1000;
+let lastTurnCue=null,pulseStarted=null,pulseTimer=null;
 let session=null,view=null,selected=[],lastRev=-1,lastReceipt='',busy=false,toastTimer,entering=false;
 let rollAnimation=null,rollTimer,rollInterval,noticeTimer,avatarTimer,farkleHold=null,farkleHoldTimer;
 let chatOpen=false,chatSending=false,chatUnread=0,chatKnown=null,chatSignature='';
+let chatPosition=storage.read('farkle.chat.position',null),chatDrag=null;
+if(!Number.isFinite(chatPosition?.x)||!Number.isFinite(chatPosition?.y))chatPosition=null;
 const pips={1:[4],2:[0,8],3:[0,4,8],4:[0,2,6,8],5:[0,2,4,6,8],6:[0,2,3,5,6,8]};
 function light(hex){
   const rgb=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);
@@ -47,6 +56,9 @@ function applyColours(){
   const surface=mixHex(preferences.window,'#101918',.22);
   root.style.setProperty('--surface',surface);
   root.style.setProperty('--surface-text',light(surface)?'#14261c':'#ebf2ed');
+  const cue=contrastCueColour(surface);
+  root.style.setProperty('--turn-cue',cue);
+  root.style.setProperty('--turn-cue-text',light(cue)?'#14261c':'#ebf2ed');
   for(const k of Object.keys(defaults)){ $(k+'-colour').value=preferences[k];$(k+'-value').textContent=preferences[k].toUpperCase();}
   $('colour-preview').innerHTML=avatarMarkup('You',preferences.avatar)+die(1,{valid:true})+die(5,{valid:true})+die(3);
   storage.set('farkle.appearance',preferences);
@@ -136,6 +148,43 @@ function rollMarkup(){
 }
 function openDialog(id){const el=$(id);if(!el.open)el.showModal();}
 function closeDialogs(){document.querySelectorAll('dialog[open]').forEach(d=>d.close());}
+function clearTurnPulse(){
+  clearTimeout(pulseTimer);pulseTimer=null;pulseStarted=null;
+  document.querySelector('.table-field.turn-pulse')?.classList.remove('turn-pulse');
+}
+function resetTurnCue(){lastTurnCue=null;clearTurnPulse();}
+function syncTurnCue(s){
+  // Use the actually revealed game state: never alert the next player
+  // while a previous player's Farkle animation is still being held.
+  const key=turnCueKey(s,view.uid);
+  if(!key){resetTurnCue();return;}
+  if(!view.connected||!hostActive()||$('room').hidden)return;
+  if(key!==lastTurnCue){
+    lastTurnCue=key;clearTurnPulse();
+    if(alerts.sound)turnSound.play();
+    if(alerts.visual){pulseStarted=performance.now();pulseTimer=setTimeout(clearTurnPulse,TURN_PULSE_MS);}
+  }
+  // render() replaces the dice-area node. Resume the same one-shot pulse,
+  // not a new flash, even if a chat message or receipt causes a redraw.
+  if(pulseStarted!==null&&alerts.visual){
+    const elapsed=performance.now()-pulseStarted,table=document.querySelector('.table-field');
+    if(table&&elapsed<TURN_PULSE_MS){
+      table.style.animationDelay='-'+elapsed+'ms';
+      table.classList.add('turn-pulse');
+    }
+  }
+}
+function syncAlertPreferences(){
+  $('turn-sound-toggle').checked=alerts.sound;
+  $('turn-visual-toggle').checked=alerts.visual;
+  storage.set('farkle.turnAlerts',alerts);
+}
+function unlockTurnSound(){if(alerts.sound)turnSound.unlock();}
+document.addEventListener('click',unlockTurnSound,true);
+document.addEventListener('keydown',unlockTurnSound,true);
+$('turn-sound-toggle').addEventListener('change',e=>{alerts.sound=e.target.checked;syncAlertPreferences();if(alerts.sound)turnSound.unlock();});
+$('turn-visual-toggle').addEventListener('change',e=>{alerts.visual=e.target.checked;syncAlertPreferences();if(!alerts.visual)clearTurnPulse();});
+syncAlertPreferences();
 document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
 document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d)d.close();}));
 for(const k of Object.keys(defaults))$(k+'-colour').addEventListener('input',e=>{preferences[k]=e.target.value;applyColours();if(k==='avatar')syncAvatar();});
@@ -149,11 +198,50 @@ function scoreTable(raw){
   return '<table class="score-table" aria-label="Scoring table"><tbody>'+rows.map(([name,value])=>'<tr><td>'+name+'</td><td>'+fmt(value)+'</td></tr>').join('')+'</tbody></table>';
 }
 function renderRules(){$('rules-table').innerHTML=scoreTable(view?.state?.settings||DEFAULT_SETTINGS);}
-function resetChat(){
-  chatOpen=false;chatSending=false;chatUnread=0;chatKnown=null;chatSignature='';
+function resetChat(open=false){
+  chatOpen=open;chatSending=false;chatUnread=0;chatKnown=null;chatSignature='';chatDrag=null;
+  $('chat-drag-handle').classList.remove('dragging');
   $('chat-panel').hidden=true;$('chat-input').value='';$('chat-log').replaceChildren();$('chat-error').textContent='';
   $('chat-toggle').setAttribute('aria-expanded','false');
 }
+function placeChat(x,y){
+  const panel=$('chat-panel');
+  if(panel.hidden||!panel.getClientRects().length)return;
+  const rect=panel.getBoundingClientRect();
+  chatPosition=clampPanelPosition(x,y,rect.width,rect.height,window.innerWidth,window.innerHeight);
+  panel.style.left=chatPosition.x+'px';panel.style.top=chatPosition.y+'px';
+  panel.style.right='auto';panel.style.bottom='auto';
+}
+const chatHandle=$('chat-drag-handle');
+chatHandle.addEventListener('pointerdown',e=>{
+  if(e.button!==0||e.target.closest('button'))return;
+  const rect=$('chat-panel').getBoundingClientRect();
+  chatDrag={id:e.pointerId,x:e.clientX-rect.left,y:e.clientY-rect.top};
+  chatHandle.setPointerCapture(e.pointerId);
+  chatHandle.classList.add('dragging');e.preventDefault();
+});
+chatHandle.addEventListener('pointermove',e=>{
+  if(chatDrag?.id===e.pointerId)placeChat(e.clientX-chatDrag.x,e.clientY-chatDrag.y);
+});
+function finishChatDrag(e){
+  if(chatDrag?.id!==e.pointerId)return;
+  chatDrag=null;chatHandle.classList.remove('dragging');
+  if(chatHandle.hasPointerCapture(e.pointerId))chatHandle.releasePointerCapture(e.pointerId);
+  if(chatPosition)storage.set('farkle.chat.position',chatPosition);
+}
+chatHandle.addEventListener('pointerup',finishChatDrag);
+chatHandle.addEventListener('pointercancel',finishChatDrag);
+chatHandle.addEventListener('lostpointercapture',finishChatDrag);
+chatHandle.addEventListener('keydown',e=>{
+  if(e.target!==chatHandle)return;
+  const directions={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]};
+  const delta=directions[e.key];if(!delta)return;
+  e.preventDefault();
+  const rect=$('chat-panel').getBoundingClientRect(),step=e.shiftKey?40:12;
+  placeChat(rect.left+delta[0]*step,rect.top+delta[1]*step);
+  if(chatPosition)storage.set('farkle.chat.position',chatPosition);
+});
+window.addEventListener('resize',()=>{if(chatPosition)placeChat(chatPosition.x,chatPosition.y);});
 function setChatOpen(open){
   chatOpen=open;
   $('chat-panel').hidden=!open;
@@ -166,7 +254,9 @@ function renderChat(){
   const allowed=Boolean(view?.online&&view.state.phase!=='closed');
   $('chat-toggle').hidden=!allowed;
   $('chat-panel').hidden=!allowed||!chatOpen;
+  $('chat-toggle').setAttribute('aria-expanded',String(allowed&&chatOpen));
   if(!allowed)return;
+  if(chatOpen&&chatPosition&&!chatDrag)placeChat(chatPosition.x,chatPosition.y);
   const messages=view.chat||[],ids=new Set(messages.map(m=>m.id));
   if(chatKnown&&!chatOpen)chatUnread+=messages.filter(m=>!chatKnown.has(m.id)&&m.uid!==view.uid).length;
   chatKnown=ids;
@@ -212,7 +302,7 @@ function updateView(newView){
   if(lastRev!==playRev){selected=[];lastRev=playRev;}
   const receipt=view.state.receipts?.[view.uid];
   if(receipt&&receipt.id!==lastReceipt){lastReceipt=receipt.id;if(!receipt.ok)toast(receipt.message);}
-  if(view.state.banned?.[view.uid]){toast('You were removed from the room.');exitRoom(false);return;}
+  if(view.state.banned?.[view.uid]){toast('You were kicked from the room.');exitRoom(false);return;}
   if(previous?.state.phase==='lobby'&&view.state.phase!=='lobby'&&$('settings-dialog').open)$('settings-dialog').close();
   const events=describeTransition(previous?.state,view.state,view.uid);
   if(events.roll)beginRoll(events.roll,events.notices);
@@ -239,7 +329,7 @@ async function enter(create,local=false){
   entering=true;
   $('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=true;
   try{
-    lastRev=-1;lastReceipt='';view=null;selected=[];stopRoll();clearFarkleHold();clearNotices();resetChat();
+    lastRev=-1;lastReceipt='';view=null;selected=[];stopRoll();clearFarkleHold();clearNotices();resetTurnCue();resetChat(!local);
     session=local?new LocalRoom(name,updateView,toast,preferences.avatar):await OnlineRoom.enter({name,code,create,listener:updateView,error:toast,avatarColour:preferences.avatar});
     storage.set('farkle.profile',{name,code:local?'':code});
     if(!local){const url=new URL(location.href);url.searchParams.set('room',code);history.replaceState(null,'',url);}
@@ -261,7 +351,7 @@ async function exitRoom(ask=true){
   }
   const old=session;session=null;view=null;selected=[];busy=false;entering=true;
   $('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=true;
-  stopRoll();clearFarkleHold();clearNotices();resetChat();clearTimeout(avatarTimer);closeDialogs();$('room').hidden=true;$('home').hidden=false;
+  stopRoll();clearFarkleHold();clearNotices();resetTurnCue();resetChat();clearTimeout(avatarTimer);closeDialogs();$('room').hidden=true;$('home').hidden=false;
   try{await old.leave();}catch(e){console.warn(e);}
   finally{entering=false;$('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=false;}
 }
@@ -274,7 +364,7 @@ async function copyInvite(){
 }
 $('invite-button').addEventListener('click',copyInvite);
 function hostActive(){return !view?.online||view.members.some(m=>m.uid===view.host&&m.online);}
-function canSend(){return view?.connected&&hostActive()&&!view.pending&&!busy&&!rollAnimation&&!farkleHold&&view.state.turn?.stage!=='farkled'&&view.state.phase!=='closed';}
+function canSend(){return view?.connected&&hostActive()&&!view.pending&&!busy&&!rollAnimation&&!farkleHold&&view.state.turn?.stage!=='farkled'&&view.state.phase!=='closed'&&(view.uid===view.host||!isSpectator(view.state,view.uid));}
 async function send(action){
   if(!session||!canSend()){toast('Wait for the connection or the previous action.');return;}
   busy=true;render();
@@ -308,7 +398,7 @@ function actionButton(label,action,style='secondary',disabled=false,extra=''){
 }
 function renderPlayers(s){
   const lobby=s.phase==='lobby';
-  const playerList=lobby?view.members.map(p=>({...p,score:0})):list(s.players);
+  const playerList=lobby?view.members.map(p=>({...p,score:0})):list(s.players).filter(p=>!p.removed&&!s.banned?.[p.uid]);
   return '<div class="players">'+playerList.map(p=>{
     const member=view.members.find(x=>x.uid===p.uid);
     const online=!view.online||member?.online;
@@ -323,16 +413,28 @@ function renderPlayers(s){
       avatarMarkup(p.name,me?preferences.avatar:member?.avatarColour||p.avatarColour)+'<div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc(status)+'</span>'+
       (!lobby?'<div class="progress"><i style="width:'+Math.max(0,Math.min(100,(p.score/s.settings.target)*100))+'%"></i></div>':'')+awayInfo+awayButton+'</div>'+
       (lobby?'': '<span class="player-score">'+fmt(p.score)+'</span>')+
-      (canRemove?'<button type="button" class="quiet remove-player" data-remove="'+esc(p.uid)+'" '+(!canSend()?'disabled':'')+' title="Remove player">Remove</button>':'')+'</div>';
+      (canRemove?'<button type="button" class="quiet remove-player" data-remove="'+esc(p.uid)+'" '+(!canSend()?'disabled':'')+' title="Kick player">Kick</button>':'')+'</div>';
   }).join('')+'</div>';
+}
+function renderSpectators(s){
+  if(!view.online||!['playing','finished'].includes(s.phase))return '';
+  const spectators=view.members.filter(m=>isSpectator(s,m.uid));
+  if(!spectators.length)return '';
+  return '<section class="panel spectator-panel"><div class="section-head"><h3>'+(s.phase==='finished'?'New players for next game':'Spectators')+'</h3><span class="stat-label">'+spectators.length+'</span></div><div class="players">'+spectators.map(p=>{
+    const me=p.uid===view.uid;
+    return '<div class="player spectator-player">'+avatarMarkup(p.name,me?preferences.avatar:p.avatarColour)+
+      '<div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc([me?'You':'',p.online?'Watching':'Offline','Next game'].filter(Boolean).join(' · '))+'</span></div>'+
+      (view.uid===view.host&&p.uid!==view.host?'<button type="button" class="quiet remove-player" data-remove="'+esc(p.uid)+'" '+(!canSend()?'disabled':'')+' title="Kick spectator">Kick</button>':'')+'</div>';
+  }).join('')+'</div></section>';
 }
 function summary(s){
   const r=s.settings;
   return '<div class="rule-summary"><div><span class="stat-label">Winning target</span><strong>'+fmt(r.target)+' pts</strong></div><div><span class="stat-label">First bank minimum</span><strong>'+fmt(r.entry)+' pts</strong></div><div><span class="stat-label">Individual pairs</span><strong>'+(r.pairs?'Enabled':'Disabled')+'</strong></div><div><span class="stat-label">3-Farkle penalty</span><strong>'+(r.farklePenalty?'−'+fmt(r.farklePenalty)+' pts':'Off')+'</strong></div><div><span class="stat-label">End game</span><strong>'+({round:'Finish round',all:'Final turns',instant:'Immediate'}[r.ending])+'</strong></div></div>';
 }
 function sidebar(s){
-  const history=list(s.history);
+  const history=list(s.history).filter(h=>!s.banned?.[h.uid]);
   return '<aside class="sidebar"><section class="panel"><div class="section-head"><h3>'+(s.phase==='lobby'?'Players':'Scoreboard')+'</h3><span class="stat-label">'+(s.phase==='lobby'?view.members.length+' / '+(view.online?'12':'1'):'Target '+fmt(s.settings.target))+'</span></div>'+renderPlayers(s)+'</section>'+
+    renderSpectators(s)+
     (s.phase==='lobby'?'<section class="panel"><h3>Room rules</h3>'+summary(s)+'</section>':
     '<section class="panel"><h3>Recent turns</h3><div class="history">'+(history.length?history.map(h=>'<div class="history-item"><span>'+esc(h.player)+'</span><strong class="'+(h.kind==='Banked'?'':'bad')+'">'+(h.kind==='Banked'?'+'+fmt(h.points):esc(h.kind)+(h.points<0?' −'+fmt(-h.points):''))+'</strong></div>').join(''):'<p class="muted">No completed turns yet.</p>')+'</div></section>')+
     '<section class="panel"><div class="section-head"><h3>Scoring reference</h3></div>'+scoreTable(s.settings)+'</section></aside>';
@@ -350,8 +452,11 @@ function lobby(s){
 }
 function playing(s){
   const t=s.turn,player=currentPlayer(s),mine=view.uid===s.current,host=view.uid===view.host;
+  const spectator=view.online&&isSpectator(s,view.uid);
   if(!player)return '<div class="room-layout"><section class="panel game-board"><div class="game-head"><h2>Waiting for final catch-up turns</h2></div><div class="notice">'+esc(s.notice)+'</div><p class="muted">The other final turns are complete. Away players can return and take their missed turns before a winner is declared.</p>'+(!hostActive()?'<div class="setup-note">Host disconnected. The match will resume when they return.</div>':'')+(host?'<div class="host-controls">'+actionButton('Restart','restart','quiet',!canSend())+actionButton('End game','end','quiet',!canSend())+'</div>':'')+'</section>'+sidebar(s)+'</div>';
   const deadline=awayDeadline(s);
+  const firstDeadline=firstRollDeadline(s);
+  const firstWarning=firstDeadline!==null?'<div class="away-notice first-roll-warning" role="status" data-first-roll-warning hidden><strong>'+esc(mine?'Your turn will be skipped':player.name+' has not rolled')+'</strong><span>'+(mine?'Roll within ':'Auto-skip in ')+'<b data-first-roll-countdown="'+firstDeadline+'">5</b>s. '+(mine?'Your missed turn':'Their missed turn')+' will be saved.</span></div>':'';
   const ownPlayer=list(s.players).find(p=>p.uid===view.uid);
   const awayNotice=player.away&&t.stage!=='farkled'?'<div class="away-notice" role="status">'+(deadline!==null?'<strong>'+esc(player.name)+' is temporarily away</strong><span>Turn skips in <b data-away-countdown="'+deadline+'">8</b>s. '+(t.played?'Already saved points are banked if eligible.':'An unstarted turn is saved for later.')+'</span>':'<strong>All players are away</strong><span>The game is paused until someone returns. No extra missed turns are counted.</span>')+'</div>':t.makeup?'<div class="away-notice"><strong>Catch-up turn</strong><span>'+fmt(lostTurns(player))+' missed turn'+(lostTurns(player)===1?'':'s')+' remaining for '+esc(player.name)+'.</span></div>':'';
   const dice=list(t.dice),saved=list(t.saved),scoring=selectionScore(s,selected),rolled=t.stage==='rolled',selectable=canSelectDice(s),farkled=t.stage==='farkled';
@@ -364,19 +469,25 @@ function playing(s){
   let hint=rollAnimation?'Rolling the dice…':farkled?'Farkle! Next turn starts shortly.':selectable&&valid.length?(mine?(selected.length?(scoring?'Selected combo: +'+fmt(scoring.points)+' points':'Select a complete scoring combination.'):(rolled?'Select highlighted dice to save.':'Save more scoring dice, roll or bank.')):'Waiting for '+(player?.name||'the player')+' to choose dice.'):(t.hot?'Hot dice — all six are available again.':t.remaining+' dice ready to roll.');
   const bankReady=!farkled&&potential>=min&&potential>0&&(!(rolled||selected.length)||scoring!==null);
   const canSteal=s.settings.steal&&!rolled&&!t.points&&!saved.length&&s.previous?.available;
+  const risk=farkleRisk(s);
+  const riskWarning=mine&&!player.away&&!rollAnimation&&!farkled&&risk.total>0?
+    '<div class="risk-warning" role="status"><strong>⚠ '+fmt(risk.total)+' points at risk if you Farkle</strong><span>'+
+    [risk.unbanked?fmt(risk.unbanked)+' unbanked turn points':'',risk.penalty?'−'+fmt(risk.penalty)+' from your banked score (third consecutive Farkle)':''].filter(Boolean).join(' · ')+'</span></div>':'';
   const final=s.catchupOnly?'Final catch-up turns':s.finalTriggered?'Final turns • '+list(s.finalRemaining).length+' remaining':'';
-  const farkle=!rollAnimation&&!farkled&&s.lastRoll?.farkle?'<div class="saved-block"><span class="stat-label">Last Farkle · '+esc(s.lastRoll.name)+'</span><div class="small-dice">'+list(s.lastRoll.dice).map(n=>die(n)).join('')+'</div></div>':'';
+  const farkle=!rollAnimation&&!farkled&&s.lastRoll?.farkle&&!s.banned?.[s.lastRoll.uid]?'<div class="saved-block"><span class="stat-label">Last Farkle · '+esc(s.lastRoll.name)+'</span><div class="small-dice">'+list(s.lastRoll.dice).map(n=>die(n)).join('')+'</div></div>':'';
   return '<div class="room-layout"><section class="panel game-board"><div class="game-head"><div><h2>'+esc(rollAnimation?(rollAnimation.uid===view.uid?'You are rolling…':rollAnimation.name+' is rolling…'):farkled?(mine?'You Farkled!':(player?.name||'Player')+' Farkled!'):mine?'Your turn':(player?.name||'Player')+'’s turn')+'</h2><p class="muted">'+(final||'Target '+fmt(s.settings.target)+' points')+'</p></div><span class="round-tag">Round '+s.round+'</span></div>'+
     '<div class="notice '+(s.finalTriggered?'final':'')+'">'+esc(rollAnimation?'Rolling dice…':s.notice)+'</div>'+
     awayNotice+
+    firstWarning+
     (ownPlayer?.away&&!mine?'<p class="away-self-hint">You are away. Use the button next to your name to return.</p>':'')+
     (!hostActive()?'<div class="setup-note">Host disconnected. The match will resume when they return on the same browser.</div>':'')+
     '<div class="score-tray"><div><span class="stat-label">Turn points</span><div class="stat">'+fmt(shownPoints)+'</div></div><div><span class="stat-label">'+(rolled||selected.length?'Selection':'Potential bank')+'</span><div class="stat positive">'+(rolled||selected.length?(scoring?'+'+fmt(scoring.points):'—'):fmt(shownPoints))+'</div></div></div>'+
     '<div class="table-field"><div class="dice-row '+(rollAnimation?'rolling-dice':'')+'">'+diceHtml+'</div><p class="selection-hint">'+esc(hint)+'</p></div>'+
     '<div class="saved-block"><span class="stat-label">Saved dice'+(saved.length?' · '+saved.length:'')+(t.stolen?' · '+fmt(t.stolen)+' inherited points':'')+'</span><div class="small-dice">'+(saved.length?saved.slice(-24).map(n=>die(n)).join(''):'<span class="muted">None yet</span>')+'</div></div>'+farkle+
-    '<div class="action-row">'+actionButton('Roll dice','roll','secondary',!available||t.stage!=='ready'||selected.length>0)+actionButton('Save dice','save','secondary',!available||!selectable||scoring===null)+actionButton('Bank '+(bankReady?fmt(potential):''),'bank','primary',!available||!bankReady)+'</div>'+
-    (canSteal?'<div class="steal-row">'+actionButton('Build on '+fmt(s.previous.points)+' pts · roll '+s.previous.remaining+' dice','steal','secondary',!available)+'</div>':'')+
-    '<p class="bank-hint">'+(min?'Minimum to bank: '+fmt(min)+' points.':'Bank any positive turn score.')+'</p>'+
+    riskWarning+
+    (spectator?'':'<div class="action-row">'+actionButton('Roll dice','roll','secondary',!available||t.stage!=='ready'||selected.length>0)+actionButton('Save dice','save','secondary',!available||!selectable||scoring===null)+actionButton('Bank '+(bankReady?fmt(potential):''),'bank','primary',!available||!bankReady)+'</div>')+
+    (!spectator&&canSteal?'<div class="steal-row">'+actionButton('Build on '+fmt(s.previous.points)+' pts · roll '+s.previous.remaining+' dice','steal','secondary',!available)+'</div>':'')+
+    (spectator?'':'<p class="bank-hint">'+(min?'Minimum to bank: '+fmt(min)+' points.':'Bank any positive turn score.')+'</p>')+
     (host?'<div class="host-controls">'+actionButton('Skip current player','skip','quiet',!canSend())+actionButton('Restart','restart','quiet',!canSend())+actionButton('End game','end','quiet',!canSend())+'</div>':'')+
     '</section>'+sidebar(s)+'</div>';
 }
@@ -389,17 +500,27 @@ function finished(s){
 function render(){
   if(!view)return;
   const s=farkleHold?.state||view.state;s.settings=normalizeSettings(s.settings);
-  $('room-kicker').textContent=view.online?'Online room':'Offline practice';
+  const spectator=view.online&&isSpectator(s,view.uid);
+  $('room-kicker').textContent=view.online?(spectator?'Online room · Spectating':'Online room'):'Offline practice';
   $('room-title').textContent=view.online?view.code:'Practice table';
   $('connection').classList.toggle('offline',!view.connected||!hostActive());
   $('connection').innerHTML='<i></i>'+(!view.online?'Offline mode':!view.connected?'Reconnecting…':!hostActive()?'Host offline':view.pending||busy?'Syncing…':'Connected');
   $('invite-button').hidden=!view.online;
-  $('room-content').innerHTML=s.phase==='lobby'?lobby(s):s.phase==='playing'?playing(s):s.phase==='finished'?finished(s):'<section class="panel"><h2>Room closed</h2><p class="muted">The host ended the room.</p>'+actionButton('Return home','leave','secondary')+'</section>';
-  renderRules();updateAwayCountdown();renderChat();
+  const spectatorNotice=spectator?'<div class="spectator-notice" role="status"><strong>'+(s.phase==='finished'?'You are ready for the next game':'You are spectating this game')+'</strong><span>You can watch and chat. You will be eligible to play when the host starts a new match.</span></div>':'';
+  $('room-content').innerHTML=spectatorNotice+(s.phase==='lobby'?lobby(s):s.phase==='playing'?playing(s):s.phase==='finished'?finished(s):'<section class="panel"><h2>Room closed</h2><p class="muted">The host ended the room.</p>'+actionButton('Return home','leave','secondary')+'</section>');
+  renderRules();updateAwayCountdown();renderChat();syncTurnCue(s);
 }
 function updateAwayCountdown(){
   const el=document.querySelector('[data-away-countdown]');
-  if(el)el.textContent=String(Math.max(0,Math.min(8,Math.ceil((Number(el.dataset.awayCountdown)-Date.now())/1000))));
+  const now=Date.now();
+  if(el)el.textContent=String(countdownSeconds(Number(el.dataset.awayCountdown),now,8));
+  const timer=document.querySelector('[data-first-roll-countdown]');
+  const warning=document.querySelector('[data-first-roll-warning]');
+  if(timer&&warning){
+    const deadline=Number(timer.dataset.firstRollCountdown);
+    warning.hidden=!showFirstRollWarning(deadline,now,FIRST_ROLL_WARNING_MS);
+    timer.textContent=String(countdownSeconds(deadline,now,FIRST_ROLL_DELAY_MS/1000));
+  }
 }
 setInterval(updateAwayCountdown,250);
 $('room-content').addEventListener('click',e=>{
@@ -412,13 +533,13 @@ $('room-content').addEventListener('click',e=>{
   }
   if(button.dataset.remove){
     const p=view.members.find(m=>m.uid===button.dataset.remove);
-    if(p&&confirm('Remove '+p.name+' from this room?'))send({type:'remove',target:p.uid});return;
+    if(p&&confirm('Kick '+p.name+' from this room? Their score, saved turns and turn history will be removed. They cannot rejoin this room.'))send({type:'remove',target:p.uid});return;
   }
   const type=button.dataset.action;
   if(type==='invite')return copyInvite();
   if(type==='settings')return openSettings();
   if(type==='leave')return exitRoom(false);
   if(type==='close-room'){if(confirm('Close the room for all players?'))send({type:'close'});return;}
-  if(['restart','skip','end'].includes(type)&&!confirm(({restart:'Return to lobby and reset all scores?',skip:'Skip the current player and lose their turn points?',end:'End the game and declare the current leader?'}[type])))return;
+  if(['restart','skip','end'].includes(type)&&!confirm(({restart:'Return to lobby and reset all scores?',skip:'Skip the current player? Unbanked points are lost, but their turn is saved for catch-up.',end:'End the game and declare the current leader?'}[type])))return;
   if(type){const action={type};if(type==='save'||type==='bank')action.indices=[...selected];send(action);}
 });
