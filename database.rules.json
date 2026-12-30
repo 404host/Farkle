@@ -5,7 +5,7 @@
     "rooms": {
       "$code": {
         ".read": "auth != null && $code.matches(/^[A-Z0-9]{4,16}$/)",
-        ".write": "auth != null && $code.matches(/^[A-Z0-9]{4,16}$/) && !data.exists() && newData.child('meta/host').val() === auth.uid && newData.child('members').child(auth.uid).exists() && newData.child('state/phase').val() === 'lobby'",
+        ".write": "(auth != null && $code.matches(/^[A-Z0-9]{4,16}$/) && !data.exists() && newData.child('meta/host').val() === auth.uid && newData.child('members').child(auth.uid).exists() && newData.child('state/phase').val() === 'lobby') || (auth != null && auth.uid === 'X14W5ogv13cVJ6RcIE0lHcujESk1' && data.exists() && !newData.exists() && !data.child('activity/connections').exists() && ((data.child('activity/version').val() === 1 && data.child('activity/lastSeen').isNumber() && data.child('activity/lastSeen').val() <= now - 86400000) || (data.child('activity/version').val() !== 1 && data.child('activity/legacyEmptySince').isNumber() && data.child('activity/legacyEmptySince').val() <= now - 86400000)))",
         ".validate": "newData.hasChildren(['meta','members','state'])",
         "meta": {
           ".validate": "newData.hasChildren(['host','createdAt']) && newData.child('host').isString() && newData.child('createdAt').isNumber()"
@@ -16,8 +16,17 @@
             ".validate": "newData.hasChildren(['name','joinedAt']) && newData.child('name').isString() && newData.child('name').val().length > 0 && newData.child('name').val().length <= 24 && newData.child('joinedAt').isNumber() && (!data.exists() || (newData.child('joinedAt').val() === data.child('joinedAt').val() && newData.child('name').val() === data.child('name').val()))",
             "name": {},
             "joinedAt": {},
-            "connections": {"$connection": {".validate": "newData.val() === true"}},
-            "$other": { ".validate": false }
+            "connections": {
+              "$connection": {
+                ".validate": "newData.val() === true"
+              }
+            },
+            "$other": {
+              ".validate": false
+            },
+            "avatarColour": {
+              ".validate": "newData.isString() && newData.val().matches(/^#[0-9a-fA-F]{6}$/)"
+            }
           }
         },
         "state": {
@@ -34,11 +43,41 @@
             "target": {},
             "indices": {},
             "settings": {},
-            "$other": { ".validate": false }
+            "$other": {
+              ".validate": false
+            }
           }
         },
-        "$other": { ".validate": false }
-      }
+        "$other": {
+          ".validate": false
+        },
+        "activity": {
+          "version": {
+            ".write": "auth != null && root.child('rooms').child($code).child('members').child(auth.uid).exists() && newData.exists()",
+            ".validate": "newData.val() === 1"
+          },
+          "lastSeen": {
+            ".write": "auth != null && root.child('rooms').child($code).child('members').child(auth.uid).exists() && newData.exists()",
+            ".validate": "newData.isNumber() && newData.val() <= now && (!data.exists() || newData.val() >= data.val())"
+          },
+          "connections": {
+            "$uid": {
+              "$connection": {
+                ".write": "auth != null && root.child('rooms').child($code).child('members').child(auth.uid).exists() && auth.uid === $uid",
+                ".validate": "newData.val() === true"
+              }
+            }
+          },
+          "legacyEmptySince": {
+            ".write": "auth != null && auth.uid === 'X14W5ogv13cVJ6RcIE0lHcujESk1' && root.child('rooms').child($code).child('meta').exists() && root.child('rooms').child($code).child('activity/version').val() !== 1",
+            ".validate": "newData.isNumber() && newData.val() <= now"
+          },
+          "$other": {
+            ".validate": false
+          }
+        }
+      },
+      ".read": "auth != null && auth.uid === 'X14W5ogv13cVJ6RcIE0lHcujESk1'"
     }
   }
 }

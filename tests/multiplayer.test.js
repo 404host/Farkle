@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {OnlineRoom,LocalRoom,validCode,cleanCode,roomCode,configured} from '../multiplayer.js';
-import {newRoom} from '../game.js';
+import {newRoom,applyAction,FARKLE_DELAY_MS} from '../game.js';
 import {readFileSync} from 'node:fs';
 
 function mockRoom(){
@@ -62,7 +62,7 @@ test('simulated transport: host authority, stale/illegal request, transaction re
   write('rooms/CODE1234/requests/host',{id,type:'roll',rev:2});await host.pump();
   assert.deepEqual(read('rooms/CODE1234/state'),old);
   assert.equal(read('rooms/CODE1234/requests/host'),null);
-  assert.deepEqual(errors,[]);
+  assert.deepEqual(errors,[]);await host.leave();await guest.leave();
 });
 test('offline transport use of same reducer',async()=>{
   let last;
@@ -80,4 +80,22 @@ test('security rules deny unauthenticated global access; host-only state and own
   assert.match(room.requests.$uid['.write'],/auth.uid === \$uid/);
   assert.match(room.requests.$uid['.write'],/!data.exists/);
   assert.match(room.members.$uid['.write'],/auth.uid === \$uid/);
+});
+test('host schedules automatic failed-roll resolution, and avatar colour syncs',async()=>{
+  const {host,guest,write,errors}=mockRoom();
+  await guest.setAvatar('#FF0088');
+  assert.equal(host.members.find(m=>m.uid==='guest').avatarColour,'#ff0088');
+  const members=host.members;
+  let s=applyAction(newRoom({entry:0}),{type:'start',rev:0},'host',{host:'host',members});
+  s=applyAction(s,{type:'roll',rev:s.rev},'host',{host:'host',members,now:Date.now(),roll:()=>[2,2,3,3,4,6]});
+  write('rooms/CODE1234/state',s);
+  host.scheduleFarkle();
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(guest.latest.state.current,'host');
+  assert.equal(guest.latest.state.turn.stage,'farkled');
+  await new Promise(resolve=>setTimeout(resolve,FARKLE_DELAY_MS));
+  assert.equal(guest.latest.state.current,'guest');
+  assert.deepEqual(host.latest.state,guest.latest.state);
+  assert.deepEqual(errors,[]);
+  await host.leave();await guest.leave();
 });

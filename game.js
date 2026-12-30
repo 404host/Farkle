@@ -1,9 +1,11 @@
 // Pure, deterministic Farkle rules. No Firebase or DOM dependencies.
 export const DEFAULT_SETTINGS = Object.freeze({
   target: 10000, entry: 500, minimum: 0, tripleOne: 300,
-  ending: 'round', cumulative: false, steal: false, pairs: false,
+  ending: 'round', cumulative: false, steal: false, pairs: false, farklePenalty: 0,
   pairValues: [0, 0, 0, 0, 0, 0],
 });
+export const ROLL_ANIMATION_MS = 760;
+export const FARKLE_DELAY_MS = ROLL_ANIMATION_MS + 1000;
 export const list = value => Array.isArray(value) ? value.filter(v => v != null) : Object.values(value || {});
 const integer = (v, min, max, fallback) => Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max ? Number(v) : fallback;
 export function normalizeSettings(s = {}) {
@@ -15,6 +17,7 @@ export function normalizeSettings(s = {}) {
     tripleOne: integer(s.tripleOne, 1, 100000, 300),
     ending: ['round','all','instant'].includes(s.ending) ? s.ending : 'round',
     cumulative: s.cumulative === true, steal: s.steal === true,
+    farklePenalty: integer(s.farklePenalty, 0, 10000000, 0),
     pairs: s.pairs === true,
     pairValues: Array.from({length:6}, (_, i) => integer(values[i], 0, 100000, 0))
   };
@@ -90,9 +93,14 @@ export function turn() {
 export const currentPlayer = state => list(state.players).find(p=>p.uid===state.current);
 export const bankMinimum = (state,player=currentPlayer(state)) =>
   Math.max(state.settings.minimum,player?.entered?0:state.settings.entry);
+export function canSelectDice(state){
+  const t=state.turn;
+  return Boolean(state.phase==='playing'&&t&&list(t.dice).length&&
+    (t.stage==='rolled'||(t.stage==='ready'&&!t.hot)));
+}
 export function selectionScore(state, indices) {
   const t=state.turn, dice=list(t?.dice);
-  if(!t || t.stage!=='rolled' || !Array.isArray(indices) || !indices.length ||
+  if(!canSelectDice(state) || !Array.isArray(indices) || !indices.length ||
      new Set(indices).size!==indices.length || indices.some(i=>!Number.isInteger(i)||i<0||i>=dice.length))return null;
   const selected=indices.map(i=>dice[i]), points=scoreDice(selected,state.settings);
   if(points===null)return null;
@@ -108,7 +116,7 @@ function record(s,player,points,kind) {
 function finish(s) {
   s.phase='finished';
   const active=s.players.filter(p=>!p.removed);
-  const high=Math.max(...active.map(p=>p.score),0);
+  const high=active.length?Math.max(...active.map(p=>p.score)):0;
   s.winners=active.filter(p=>p.score===high).map(p=>p.uid);
   s.notice=active.length===0?'Game ended.':active.filter(p=>p.score===high).map(p=>p.name).join(' & ')+' win'+(s.winners.length===1?'s':'')+' with '+high.toLocaleString('en-US')+' points!';
   s.finalRemaining=[]; s.turn=turn(); return s;
@@ -148,7 +156,7 @@ function save(s,indices) {
   if(t.hot){t.remaining=6;t.locked=t.points;t.cycle=[];}
   s.notice=t.hot?'Hot dice! Roll six fresh dice or bank.':scoring.points.toLocaleString('en-US')+' points secured for this turn.';
 }
-function throwDice(s,player,random) {
+function throwDice(s,player,random,now) {
   const t=s.turn;
   requireThat(t.stage==='ready','Save scoring dice before rolling again.');
   const dice=random(t.remaining);
@@ -157,10 +165,15 @@ function throwDice(s,player,random) {
   s.lastRoll={uid:player.uid,name:player.name,dice,farkle:false,rollRev:s.rev+1,lostPoints:0};
   if(!highlightIndices(dice,s.settings).length){
     s.lastRoll.farkle=true;
-    const lost=t.points;s.lastRoll.lostPoints=lost;record(s,player,0,'Farkle');
+    const lost=t.points;
+    const streak=(player.farkleStreak||0)+1;
+    const penalty=streak>=3?s.settings.farklePenalty:0;
+    s.lastRoll.lostPoints=lost;s.lastRoll.penalty=penalty;s.lastRoll.streak=streak;
+    // Keep the failed dice and current player visible until the host resolves.
+    t.stage='farkled';t.points=0;t.resolveAt=now+FARKLE_DELAY_MS;
     s.previous={available:false};
-    s.notice=player.name+' Farkled'+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+'.';
-    return advance(s,player,false);
+    s.notice=player.name+' Farkled'+(lost?' — '+lost.toLocaleString('en-US')+' turn points lost':'')+(penalty?' — '+penalty.toLocaleString('en-US')+' point three-Farkle penalty':'')+'.';
+    return s;
   }
   s.notice=player.name+' rolled '+dice.join(', ')+'.';
   return s;
@@ -172,18 +185,31 @@ export function applyAction(state, action, actor, context={}) {
   s.settings=normalizeSettings(s.settings);s.players=list(s.players);s.banned=s.banned||{};s.receipts=s.receipts||{};
   s.rev=Number(s.rev)||0;
   const host=actor===context.host, type=action.type;
+  const now=Number.isFinite(context.now)?context.now:0;
   requireThat(action.rev===s.rev,'Game changed. Please try again.');
   requireThat(!s.banned[actor], 'You were removed from the room.');
-  const hostOnly=['settings','start','restart','remove','skip','end','rematch','close'];
+  const hostOnly=['settings','start','restart','remove','skip','end','rematch','close','resolveFarkle'];
   if(hostOnly.includes(type))requireThat(host,'Only the host can do that.');
-  if(type==='settings'){
+  requireThat(s.turn?.stage!=='farkled'||type==='resolveFarkle','Wait for the Farkle announcement to finish.');
+  if(type==='resolveFarkle'){
+    requireThat(s.phase==='playing'&&s.turn?.stage==='farkled','No Farkle is pending.');
+    requireThat(now>=s.turn.resolveAt,'Wait for the Farkle announcement to finish.');
+    const player=currentPlayer(s);
+    requireThat(player&&!player.removed,'No active player.');
+    const streak=(player.farkleStreak||0)+1;
+    const penalty=streak>=3?s.settings.farklePenalty:0;
+    player.farkleStreak=streak>=3?0:streak;
+    player.score-=penalty;
+    record(s,player,penalty?-penalty:0,'Farkle');
+    advance(s,player,false);
+  } else if(type==='settings'){
     requireThat(s.phase==='lobby','Rules cannot change once play begins.');
     s.settings=normalizeSettings(action.settings);s.notice='Room rules updated.';
   } else if(type==='start'){
     requireThat(s.phase==='lobby','Game already started.');
     const available=list(context.members).filter(p=>p.online!==false&&!s.banned[p.uid]);
     requireThat(available.length>=(context.local?1:2)&&available.length<=12,'You need 2–12 connected players.');
-    s.players=available.map(p=>({uid:p.uid,name:p.name,score:0,entered:false,removed:false}));
+    s.players=available.map(p=>({uid:p.uid,name:p.name,score:0,entered:false,removed:false,farkleStreak:0,avatarColour:p.avatarColour||'#3c5649'}));
     s.phase='playing';s.round=1;s.turnNo=1;s.current=s.players[0].uid;s.turn=turn();
     s.history=[];s.finalTriggered=false;s.finalRemaining=[];s.previous={available:false};s.winners=[];
     s.notice=s.players[0].name+' starts the game.';
@@ -220,17 +246,17 @@ export function applyAction(state, action, actor, context={}) {
       requireThat(actor===s.current,'It is not your turn.');
       const t=s.turn;
       if(type==='roll'){
-        throwDice(s,player,context.roll||secureRoll);
+        throwDice(s,player,context.roll||secureRoll,now);
       }else if(type==='steal'){
         requireThat(s.settings.steal&&t.stage==='ready'&&!t.points&&!list(t.saved).length&&s.previous?.available,'No roll available to build on.');
         t.remaining=s.previous.remaining;t.points=s.previous.points;t.locked=t.points;t.stolen=t.points;
-        throwDice(s,player,context.roll||secureRoll);
+        throwDice(s,player,context.roll||secureRoll,now);
       }else if(type==='save'){
         save(s,list(action.indices));
       }else if(type==='bank'){
-        if(t.stage==='rolled')save(s,list(action.indices));
+        if(t.stage==='rolled'||list(action.indices).length)save(s,list(action.indices));
         requireThat(t.stage==='ready'&&t.points>0&&t.points>=bankMinimum(s,player),'Not enough turn points to bank.');
-        player.score+=t.points;player.entered=true;
+        player.score+=t.points;player.entered=true;player.farkleStreak=0;
         record(s,player,t.points,'Banked');
         s.previous={available:t.remaining>0&&t.remaining<6,remaining:t.remaining,points:t.points};
         s.notice=player.name+' banked '+t.points.toLocaleString('en-US')+' points.';
@@ -263,7 +289,7 @@ export function describeTransition(previous,next,viewer) {
       if(incoming.farkle){
         const lost=Number(incoming.lostPoints??previous.turn?.points??0);
         const subject=incoming.uid===viewer?'You':incoming.name;
-        events.notices.push({kind:'farkle',title:'FARKLE!',body:subject+' rolled'+' no scoring dice. '+(lost>0?lost.toLocaleString('en-US')+' unbanked points lost.':'Turn ended.')});
+        events.notices.push({kind:'farkle',title:'FARKLE!',body:subject+' rolled no scoring dice. '+(lost>0?lost.toLocaleString('en-US')+' unbanked points lost.':'Turn ended.')+(incoming.penalty?' Third consecutive Farkle: −'+incoming.penalty.toLocaleString('en-US')+' points.':'')});
       }
     }
   }

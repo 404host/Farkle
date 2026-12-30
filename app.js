@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition } from './game.js';
+import { DEFAULT_SETTINGS,normalizeSettings,list,scoreDice,highlightIndices,selectionScore,bankMinimum,currentPlayer,describeTransition,canSelectDice,ROLL_ANIMATION_MS,FARKLE_DELAY_MS } from './game.js';
 import { OnlineRoom,LocalRoom,configured,roomCode,cleanCode,cleanName } from './multiplayer.js';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -7,12 +7,12 @@ const storage={
   read(key,fallback){try{return JSON.parse(localStorage.getItem(key))??fallback;}catch{return fallback;}},
   set(key,val){try{localStorage.setItem(key,JSON.stringify(val));}catch{}}
 };
-const defaults={background:'#142e2a',window:'#1a2826',dice:'#f7eedc',highlight:'#adf07e'};
+const defaults={background:'#142e2a',window:'#1a2826',dice:'#f7eedc',highlight:'#adf07e',avatar:'#3c5649',accent:'#b1ed89'};
 const colourPattern=/^#[0-9a-f]{6}$/i;
 let preferences={...defaults,...storage.read('farkle.appearance',{})};
 for(const k of Object.keys(defaults))if(!colourPattern.test(preferences[k]))preferences[k]=defaults[k];
 let session=null,view=null,selected=[],lastRev=-1,lastReceipt='',busy=false,toastTimer,entering=false;
-let rollAnimation=null,rollTimer,rollInterval,noticeTimer;
+let rollAnimation=null,rollTimer,rollInterval,noticeTimer,avatarTimer,farkleHold=null,farkleHoldTimer;
 const pips={1:[4],2:[0,8],3:[0,4,8],4:[0,2,6,8],5:[0,2,4,6,8],6:[0,2,3,5,6,8]};
 function light(hex){
   const rgb=[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16)/255);
@@ -27,6 +27,8 @@ function applyColours(){
   root.style.setProperty('--bg',preferences.background);root.style.setProperty('--dice',preferences.dice);
   root.style.setProperty('--pip',light(preferences.dice)?'#17201c':'#ffffff');
   root.style.setProperty('--highlight',preferences.highlight);
+  root.style.setProperty('--accent',preferences.accent);
+  root.style.setProperty('--ink',light(preferences.accent)?'#17211b':'#ffffff');
   const win=preferences.window,isLight=light(win),ink=isLight?'#16211b':'#f2f5ee';
   root.style.setProperty('--panel',win);
   root.style.setProperty('--text',ink);
@@ -35,18 +37,29 @@ function applyColours(){
   root.style.setProperty('--panel-inset',mixHex(win,'#000000',.10));
   root.style.setProperty('--panel2',mixHex(win,isLight?'#000000':'#ffffff',.10));
   root.style.setProperty('--panel-hover',mixHex(win,isLight?'#000000':'#ffffff',.17));
-  root.style.setProperty('--panel-accent',isLight?'#24592f':'#b1ed89');
-  root.style.setProperty('--active-panel',mixHex(win,isLight?'#3c7c40':'#a6ce7a',.20));
+  root.style.setProperty('--panel-accent',preferences.accent);
+  root.style.setProperty('--active-panel',mixHex(win,preferences.accent,.20));
   root.style.setProperty('--bad-text',isLight?'#9b2518':'#f3ba9a');
-  root.style.setProperty('--page-accent',light(preferences.background)?'#24592f':'#b1ed89');
+  root.style.setProperty('--page-accent',preferences.accent);
   root.style.setProperty('--page-text',light(preferences.background)?'#14261c':'#f4f6ed');
   root.style.setProperty('--page-muted',light(preferences.background)?'#314b3b':'#b8d5be');
   const surface=mixHex(preferences.window,'#101918',.22);
   root.style.setProperty('--surface',surface);
   root.style.setProperty('--surface-text',light(surface)?'#14261c':'#ebf2ed');
   for(const k of Object.keys(defaults)){ $(k+'-colour').value=preferences[k];$(k+'-value').textContent=preferences[k].toUpperCase();}
-  $('colour-preview').innerHTML=die(1,{valid:true})+die(5,{valid:true})+die(3);
+  $('colour-preview').innerHTML=avatarMarkup('You',preferences.avatar)+die(1,{valid:true})+die(5,{valid:true})+die(3);
   storage.set('farkle.appearance',preferences);
+}
+function avatarMarkup(name,colour){
+  const hex=colourPattern.test(colour||'')?colour:'#3c5649';
+  return '<div class="avatar" style="--avatar-colour:'+hex+';--avatar-ink:'+(light(hex)?'#17211b':'#ffffff')+'" aria-label="Profile picture">'+esc(String(name||'?').slice(0,1).toUpperCase())+'</div>';
+}
+function syncAvatar(){
+  if(!session)return;
+  render();
+  clearTimeout(avatarTimer);
+  const target=session;
+  avatarTimer=setTimeout(()=>{if(session===target)target.setAvatar(preferences.avatar).catch(e=>toast(e.message||'Avatar colour could not be saved online.'));},250);
 }
 function pipMarkup(value){
   return (pips[value]||[]).map(i=>'<span class="pip" style="grid-area:'+(Math.floor(i/3)+1)+'/'+(i%3+1)+'"></span>').join('');
@@ -81,12 +94,25 @@ function stopRoll(){
   clearTimeout(rollTimer);clearInterval(rollInterval);
   rollAnimation=null;
 }
+function clearFarkleHold(){
+  clearTimeout(farkleHoldTimer);farkleHold=null;
+}
 function randomFaces(count){
   // Decorative preview only. Actual results always come from the game state.
   return Array.from({length:count},()=>1+Math.floor(Math.random()*6));
 }
 function beginRoll(event,notices){
-  stopRoll();clearNotices();
+  stopRoll();clearFarkleHold();clearNotices();
+  // Every viewer gets the full reveal + notice time, including a slow guest
+  // receiving the resolved state shortly after the original roll.
+  if(event.farkle&&view.state.turn?.stage==='farkled'){
+    const hold={state:view.state,notices:[]};
+    farkleHold=hold;
+    farkleHoldTimer=setTimeout(()=>{
+      if(farkleHold!==hold)return;
+      clearFarkleHold();render();showNotices(hold.notices);
+    },FARKLE_DELAY_MS);
+  }
   if(window.matchMedia('(prefers-reduced-motion: reduce)').matches){
     showNotices(notices);return;
   }
@@ -102,7 +128,7 @@ function beginRoll(event,notices){
   rollTimer=setTimeout(()=>{
     if(rollAnimation!==animation)return;
     stopRoll();render();showNotices(animation.notices);
-  },760);
+  },ROLL_ANIMATION_MS);
 }
 function rollMarkup(){
   return rollAnimation.faces.map(n=>die(n,{rolling:true})).join('');
@@ -111,8 +137,8 @@ function openDialog(id){const el=$(id);if(!el.open)el.showModal();}
 function closeDialogs(){document.querySelectorAll('dialog[open]').forEach(d=>d.close());}
 document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
 document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if(e.target===d)d.close();}));
-for(const k of Object.keys(defaults))$(k+'-colour').addEventListener('input',e=>{preferences[k]=e.target.value;applyColours();});
-$('reset-colours').addEventListener('click',()=>{preferences={...defaults};applyColours();});
+for(const k of Object.keys(defaults))$(k+'-colour').addEventListener('input',e=>{preferences[k]=e.target.value;applyColours();if(k==='avatar')syncAvatar();});
+$('reset-colours').addEventListener('click',()=>{preferences={...defaults};applyColours();syncAvatar();});
 $('appearance-button').addEventListener('click',()=>openDialog('appearance-dialog'));
 $('rules-button').addEventListener('click',()=>{renderRules();openDialog('rules-dialog');});
 function scoreTable(raw){
@@ -140,6 +166,10 @@ function updateView(newView){
   const events=describeTransition(previous?.state,view.state,view.uid);
   if(events.roll)beginRoll(events.roll,events.notices);
   else if(previous&&previous.state.rev!==view.state.rev){
+    if(farkleHold&&previous.state.turn?.stage==='farkled'&&view.state.turn?.stage!=='farkled'){
+      farkleHold.notices=events.notices;
+      render();return;
+    }
     // If an older client acts before the reveal ends, never display a stale animation.
     if(rollAnimation)stopRoll();
     if(view.state.phase==='lobby'||view.state.phase==='closed')clearNotices();
@@ -158,8 +188,8 @@ async function enter(create,local=false){
   entering=true;
   $('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=true;
   try{
-    lastRev=-1;lastReceipt='';view=null;selected=[];stopRoll();clearNotices();
-    session=local?new LocalRoom(name,updateView,toast):await OnlineRoom.enter({name,code,create,listener:updateView,error:toast});
+    lastRev=-1;lastReceipt='';view=null;selected=[];stopRoll();clearFarkleHold();clearNotices();
+    session=local?new LocalRoom(name,updateView,toast,preferences.avatar):await OnlineRoom.enter({name,code,create,listener:updateView,error:toast,avatarColour:preferences.avatar});
     storage.set('farkle.profile',{name,code:local?'':code});
     if(!local){const url=new URL(location.href);url.searchParams.set('room',code);history.replaceState(null,'',url);}
     $('home').hidden=true;$('room').hidden=false;
@@ -178,9 +208,11 @@ async function exitRoom(ask=true){
     const text=view.host===view.uid?'Leave the room? The game pauses until you rejoin as host on this browser.':'Leave the room? You can rejoin with the same room code and browser.';
     if(!confirm(text))return;
   }
-  const old=session;session=null;view=null;selected=[];busy=false;
-  stopRoll();clearNotices();closeDialogs();$('room').hidden=true;$('home').hidden=false;
+  const old=session;session=null;view=null;selected=[];busy=false;entering=true;
+  $('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=true;
+  stopRoll();clearFarkleHold();clearNotices();clearTimeout(avatarTimer);closeDialogs();$('room').hidden=true;$('home').hidden=false;
   try{await old.leave();}catch(e){console.warn(e);}
+  finally{entering=false;$('join-button').disabled=$('create-button').disabled=$('practice-button').disabled=false;}
 }
 $('leave-button').addEventListener('click',()=>exitRoom());
 async function copyInvite(){
@@ -191,7 +223,7 @@ async function copyInvite(){
 }
 $('invite-button').addEventListener('click',copyInvite);
 function hostActive(){return !view?.online||view.members.some(m=>m.uid===view.host&&m.online);}
-function canSend(){return view?.connected&&hostActive()&&!view.pending&&!busy&&!rollAnimation&&view.state.phase!=='closed';}
+function canSend(){return view?.connected&&hostActive()&&!view.pending&&!busy&&!rollAnimation&&!farkleHold&&view.state.turn?.stage!=='farkled'&&view.state.phase!=='closed';}
 async function send(action){
   if(!session||!canSend()){toast('Wait for the connection or the previous action.');return;}
   busy=true;render();
@@ -200,7 +232,7 @@ async function send(action){
 }
 function openSettings(){
   const s=normalizeSettings(view.state.settings),f=$('settings-form');
-  for(const k of ['target','entry','minimum','tripleOne','ending'])f.elements[k].value=s[k];
+  for(const k of ['target','entry','minimum','tripleOne','farklePenalty','ending'])f.elements[k].value=s[k];
   for(const k of ['pairs','steal','cumulative'])f.elements[k].checked=s[k];
   $('pairs-grid').innerHTML=s.pairValues.map((v,i)=>'<div><label for="pair-'+i+'">Pair of '+(i+1)+'s</label><input id="pair-'+i+'" name="pair'+i+'" type="number" min="0" max="100000" step="1" value="'+v+'" required></div>').join('');
   togglePairs();openDialog('settings-dialog');
@@ -214,7 +246,7 @@ $('pairs-toggle').addEventListener('change',togglePairs);
 $('settings-form').addEventListener('submit',e=>{
   e.preventDefault();if(!view||view.uid!==view.host||view.state.phase!=='lobby')return;
   const f=e.currentTarget,settings={};
-  for(const k of ['target','entry','minimum','tripleOne'])settings[k]=Number(f.elements[k].value);
+  for(const k of ['target','entry','minimum','tripleOne','farklePenalty'])settings[k]=Number(f.elements[k].value);
   settings.ending=f.elements.ending.value;
   for(const k of ['pairs','steal','cumulative'])settings[k]=f.elements[k].checked;
   settings.pairValues=Array.from({length:6},(_,i)=>Number(f.elements['pair'+i].value));
@@ -231,24 +263,24 @@ function renderPlayers(s){
     const online=!view.online||member?.online;
     const active=s.phase==='playing'&&p.uid===s.current;
     const me=p.uid===view.uid,host=p.uid===view.host;
-    const status=[me?'You':'',host?'Host':'',p.removed?'Removed':online?'Connected':'Offline'].filter(Boolean).join(' · ');
+    const status=[me?'You':'',host?'Host':'',p.removed?'Removed':online?'Connected':'Offline',!lobby&&s.settings.farklePenalty&&p.farkleStreak?'Farkles '+p.farkleStreak+'/3':''].filter(Boolean).join(' · ');
     const canRemove=view.uid===view.host&&p.uid!==view.host&&!p.removed&&s.phase!=='closed';
     return '<div class="player '+(active?'active ':'')+(p.removed?'removed':'')+'">'+
-      '<div class="avatar">'+esc(p.name.slice(0,1).toUpperCase())+'</div><div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc(status)+'</span>'+
-      (!lobby?'<div class="progress"><i style="width:'+Math.min(100,(p.score/s.settings.target)*100)+'%"></i></div>':'')+'</div>'+
+      avatarMarkup(p.name,me?preferences.avatar:member?.avatarColour||p.avatarColour)+'<div class="player-info"><div class="player-name" title="'+esc(p.name)+'">'+esc(p.name)+'</div><span class="player-meta">'+esc(status)+'</span>'+
+      (!lobby?'<div class="progress"><i style="width:'+Math.max(0,Math.min(100,(p.score/s.settings.target)*100))+'%"></i></div>':'')+'</div>'+
       (lobby?'': '<span class="player-score">'+fmt(p.score)+'</span>')+
       (canRemove?'<button type="button" class="quiet remove-player" data-remove="'+esc(p.uid)+'" '+(!canSend()?'disabled':'')+' title="Remove player">Remove</button>':'')+'</div>';
   }).join('')+'</div>';
 }
 function summary(s){
   const r=s.settings;
-  return '<div class="rule-summary"><div><span class="stat-label">Winning target</span><strong>'+fmt(r.target)+' pts</strong></div><div><span class="stat-label">First bank minimum</span><strong>'+fmt(r.entry)+' pts</strong></div><div><span class="stat-label">Individual pairs</span><strong>'+(r.pairs?'Enabled':'Disabled')+'</strong></div><div><span class="stat-label">End game</span><strong>'+({round:'Finish round',all:'Final turns',instant:'Immediate'}[r.ending])+'</strong></div></div>';
+  return '<div class="rule-summary"><div><span class="stat-label">Winning target</span><strong>'+fmt(r.target)+' pts</strong></div><div><span class="stat-label">First bank minimum</span><strong>'+fmt(r.entry)+' pts</strong></div><div><span class="stat-label">Individual pairs</span><strong>'+(r.pairs?'Enabled':'Disabled')+'</strong></div><div><span class="stat-label">3-Farkle penalty</span><strong>'+(r.farklePenalty?'−'+fmt(r.farklePenalty)+' pts':'Off')+'</strong></div><div><span class="stat-label">End game</span><strong>'+({round:'Finish round',all:'Final turns',instant:'Immediate'}[r.ending])+'</strong></div></div>';
 }
 function sidebar(s){
   const history=list(s.history);
   return '<aside class="sidebar"><section class="panel"><div class="section-head"><h3>'+(s.phase==='lobby'?'Players':'Scoreboard')+'</h3><span class="stat-label">'+(s.phase==='lobby'?view.members.length+' / '+(view.online?'12':'1'):'Target '+fmt(s.settings.target))+'</span></div>'+renderPlayers(s)+'</section>'+
     (s.phase==='lobby'?'<section class="panel"><h3>Room rules</h3>'+summary(s)+'</section>':
-    '<section class="panel"><h3>Recent turns</h3><div class="history">'+(history.length?history.map(h=>'<div class="history-item"><span>'+esc(h.player)+'</span><strong class="'+(h.kind==='Banked'?'':'bad')+'">'+(h.kind==='Banked'?'+'+fmt(h.points):esc(h.kind))+'</strong></div>').join(''):'<p class="muted">No completed turns yet.</p>')+'</div></section>')+
+    '<section class="panel"><h3>Recent turns</h3><div class="history">'+(history.length?history.map(h=>'<div class="history-item"><span>'+esc(h.player)+'</span><strong class="'+(h.kind==='Banked'?'':'bad')+'">'+(h.kind==='Banked'?'+'+fmt(h.points):esc(h.kind)+(h.points<0?' −'+fmt(-h.points):''))+'</strong></div>').join(''):'<p class="muted">No completed turns yet.</p>')+'</div></section>')+
     '<section class="panel"><div class="section-head"><h3>Scoring reference</h3></div>'+scoreTable(s.settings)+'</section></aside>';
 }
 function lobby(s){
@@ -264,24 +296,24 @@ function lobby(s){
 }
 function playing(s){
   const t=s.turn,player=currentPlayer(s),mine=view.uid===s.current,host=view.uid===view.host;
-  const dice=list(t.dice),saved=list(t.saved),scoring=selectionScore(s,selected),rolled=t.stage==='rolled';
+  const dice=list(t.dice),saved=list(t.saved),scoring=selectionScore(s,selected),rolled=t.stage==='rolled',selectable=canSelectDice(s),farkled=t.stage==='farkled';
   const min=bankMinimum(s,player),potential=scoring?.total??t.points;
-  const valid=rolled?highlightIndices(dice,s.settings):[];
+  const valid=selectable?highlightIndices(dice,s.settings):[];
   const empty=!rolled&&!dice.length;
   const available=canSend()&&(mine||!view.online);
-  const diceHtml=rollAnimation?rollMarkup():empty?Array.from({length:t.remaining},()=>die(1,{placeholder:true})).join(''):dice.map((n,i)=>die(n,{index:i,valid:valid.includes(i),chosen:selected.includes(i),interactive:rolled&&mine,disabled:!available})).join('');
-  let hint=rollAnimation?'Rolling the dice…':rolled?(mine?(selected.length?(scoring?'Selected combo: +'+fmt(scoring.points)+' points':'Select a complete scoring combination.'):'Select highlighted dice to save.'):'Waiting for '+player?.name+' to choose dice.'):(t.hot?'Hot dice — all six are available again.':t.remaining+' dice ready to roll.');
-  const bankReady=potential>=min&&potential>0&&(!rolled||scoring!==null);
+  const diceHtml=rollAnimation?rollMarkup():empty?Array.from({length:t.remaining},()=>die(1,{placeholder:true})).join(''):dice.map((n,i)=>die(n,{index:i,valid:valid.includes(i),chosen:selected.includes(i),interactive:selectable&&mine,disabled:!available})).join('');
+  let hint=rollAnimation?'Rolling the dice…':farkled?'Farkle! Next turn starts shortly.':selectable&&valid.length?(mine?(selected.length?(scoring?'Selected combo: +'+fmt(scoring.points)+' points':'Select a complete scoring combination.'):(rolled?'Select highlighted dice to save.':'Save more scoring dice, roll or bank.')):'Waiting for '+(player?.name||'the player')+' to choose dice.'):(t.hot?'Hot dice — all six are available again.':t.remaining+' dice ready to roll.');
+  const bankReady=!farkled&&potential>=min&&potential>0&&(!(rolled||selected.length)||scoring!==null);
   const canSteal=s.settings.steal&&!rolled&&!t.points&&!saved.length&&s.previous?.available;
   const final=s.finalTriggered?'Final turns • '+list(s.finalRemaining).length+' remaining':'';
-  const farkle=!rollAnimation&&s.lastRoll?.farkle?'<div class="saved-block"><span class="stat-label">Last Farkle · '+esc(s.lastRoll.name)+'</span><div class="small-dice">'+list(s.lastRoll.dice).map(n=>die(n)).join('')+'</div></div>':'';
-  return '<div class="room-layout"><section class="panel game-board"><div class="game-head"><div><h2>'+esc(rollAnimation?(rollAnimation.uid===view.uid?'You are rolling…':rollAnimation.name+' is rolling…'):mine?'Your turn':(player?.name||'Player')+'’s turn')+'</h2><p class="muted">'+(final||'Target '+fmt(s.settings.target)+' points')+'</p></div><span class="round-tag">Round '+s.round+'</span></div>'+
+  const farkle=!rollAnimation&&!farkled&&s.lastRoll?.farkle?'<div class="saved-block"><span class="stat-label">Last Farkle · '+esc(s.lastRoll.name)+'</span><div class="small-dice">'+list(s.lastRoll.dice).map(n=>die(n)).join('')+'</div></div>':'';
+  return '<div class="room-layout"><section class="panel game-board"><div class="game-head"><div><h2>'+esc(rollAnimation?(rollAnimation.uid===view.uid?'You are rolling…':rollAnimation.name+' is rolling…'):farkled?(mine?'You Farkled!':(player?.name||'Player')+' Farkled!'):mine?'Your turn':(player?.name||'Player')+'’s turn')+'</h2><p class="muted">'+(final||'Target '+fmt(s.settings.target)+' points')+'</p></div><span class="round-tag">Round '+s.round+'</span></div>'+
     '<div class="notice '+(s.finalTriggered?'final':'')+'">'+esc(rollAnimation?'Rolling dice…':s.notice)+'</div>'+
     (!hostActive()?'<div class="setup-note">Host disconnected. The match will resume when they return on the same browser.</div>':'')+
-    '<div class="score-tray"><div><span class="stat-label">Turn points</span><div class="stat">'+fmt(t.points)+'</div></div><div><span class="stat-label">'+(rolled?'Selection':'Potential bank')+'</span><div class="stat positive">'+(rolled?(scoring?'+'+fmt(scoring.points):'—'):fmt(t.points))+'</div></div></div>'+
+    '<div class="score-tray"><div><span class="stat-label">Turn points</span><div class="stat">'+fmt(t.points)+'</div></div><div><span class="stat-label">'+(rolled||selected.length?'Selection':'Potential bank')+'</span><div class="stat positive">'+(rolled||selected.length?(scoring?'+'+fmt(scoring.points):'—'):fmt(t.points))+'</div></div></div>'+
     '<div class="table-field"><div class="dice-row '+(rollAnimation?'rolling-dice':'')+'">'+diceHtml+'</div><p class="selection-hint">'+esc(hint)+'</p></div>'+
     '<div class="saved-block"><span class="stat-label">Saved dice'+(saved.length?' · '+saved.length:'')+(t.stolen?' · '+fmt(t.stolen)+' inherited points':'')+'</span><div class="small-dice">'+(saved.length?saved.slice(-24).map(n=>die(n)).join(''):'<span class="muted">None yet</span>')+'</div></div>'+farkle+
-    '<div class="action-row">'+actionButton('Roll dice','roll','secondary',!available||rolled)+actionButton('Save dice','save','secondary',!available||!rolled||scoring===null)+actionButton('Bank '+(bankReady?fmt(potential):''),'bank','primary',!available||!bankReady)+'</div>'+
+    '<div class="action-row">'+actionButton('Roll dice','roll','secondary',!available||t.stage!=='ready'||selected.length>0)+actionButton('Save dice','save','secondary',!available||!selectable||scoring===null)+actionButton('Bank '+(bankReady?fmt(potential):''),'bank','primary',!available||!bankReady)+'</div>'+
     (canSteal?'<div class="steal-row">'+actionButton('Build on '+fmt(s.previous.points)+' pts · roll '+s.previous.remaining+' dice','steal','secondary',!available)+'</div>':'')+
     '<p class="bank-hint">'+(min?'Minimum to bank: '+fmt(min)+' points.':'Bank any positive turn score.')+'</p>'+
     (host?'<div class="host-controls">'+actionButton('Skip current player','skip','quiet',!canSend())+actionButton('Restart','restart','quiet',!canSend())+actionButton('End game','end','quiet',!canSend())+'</div>':'')+
@@ -295,7 +327,7 @@ function finished(s){
 }
 function render(){
   if(!view)return;
-  const s=view.state;s.settings=normalizeSettings(s.settings);
+  const s=farkleHold?.state||view.state;s.settings=normalizeSettings(s.settings);
   $('room-kicker').textContent=view.online?'Online room':'Offline practice';
   $('room-title').textContent=view.online?view.code:'Practice table';
   $('connection').classList.toggle('offline',!view.connected||!hostActive());

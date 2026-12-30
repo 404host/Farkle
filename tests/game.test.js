@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {scoreDice,highlightIndices,DEFAULT_SETTINGS,normalizeSettings,newRoom,applyAction,selectionScore,bankMinimum} from '../game.js';
+import {scoreDice,highlightIndices,DEFAULT_SETTINGS,normalizeSettings,newRoom,applyAction,selectionScore,bankMinimum,canSelectDice,FARKLE_DELAY_MS,ROLL_ANIMATION_MS} from '../game.js';
 const d=DEFAULT_SETTINGS;
 const members=['a','b','c'].map(uid=>({uid,name:uid.toUpperCase(),online:true}));
 function start(settings={}, localMembers=members){
@@ -8,7 +8,7 @@ function start(settings={}, localMembers=members){
   return applyAction(s,{type:'start',rev:s.rev},'a',{host:'a',members:localMembers,local:localMembers.length===1});
 }
 function action(s,type,actor=s.current,extra={},roll){
-  return applyAction(s,{type,rev:s.rev,...extra},actor,{host:'a',members,roll:roll?()=>roll:undefined});
+  return applyAction(s,{type,rev:s.rev,...extra},actor,{host:'a',members,now:type==='resolveFarkle'?s.turn.resolveAt:0,roll:roll?()=>roll:undefined});
 }
 test('default scoring combinations and invalid choices',()=>{
   const cases=[
@@ -80,6 +80,8 @@ test('hot dice, cumulative versus separate, and Farkle loses the entire turn',()
   s=action(s,'save','a',{indices:[0,1,2,3,4,5]});
   assert.equal(s.turn.points,1500);assert.equal(s.turn.remaining,6);assert.equal(s.turn.hot,true);
   s=action(s,'roll','a',{},[2,2,3,3,4,6]);
+  assert.equal(s.current,'a');assert.equal(s.turn.stage,'farkled');
+  s=action(s,'resolveFarkle','a');
   assert.equal(s.current,'b');assert.equal(s.players[0].score,0);assert.equal(s.lastRoll.farkle,true);
   for(const cumulative of [true,false]){
     let t=start({entry:0,cumulative});
@@ -104,7 +106,7 @@ test('finish round / all final turns / instant',()=>{
     s=action(s,'roll','b',{},[1,2,3,4,6,6]);s=action(s,'bank','b',{indices:[0]});
     if(ending==='instant'){assert.equal(s.phase,'finished');assert.deepEqual(s.winners,['b']);continue;}
     assert.equal(s.current,'c');assert.equal(s.finalTriggered,true);
-    s=action(s,'roll','c',{},[2,2,3,3,4,6]);
+    s=action(s,'roll','c',{},[2,2,3,3,4,6]);s=action(s,'resolveFarkle','a');
     if(ending==='all'){assert.equal(s.current,'a');s=action(s,'roll','a',{},[1,2,3,4,6,6]);s=action(s,'bank','a',{indices:[0]});assert.deepEqual(s.winners,['a']);}
     else assert.deepEqual(s.winners,['b']);
     assert.equal(s.phase,'finished');
@@ -142,4 +144,67 @@ test('Firebase-empty-field roundtrip and settings validation',()=>{
   s=firebaseLike(action(s,'bank','a'));
   assert.equal(s.players[0].score,100);
   assert.equal(normalizeSettings({target:0,entry:-1,pairValues:[-5]}).target,10000);
+});
+test('save multiple scoring selections from the same roll and across rerolls',()=>{
+  let s=start({entry:0});
+  s=action(s,'roll','a',{},[1,5,1,2,3,4]);
+  s=action(s,'save','a',{indices:[0]});assert.equal(s.turn.points,100);
+  assert.equal(canSelectDice(s),true);
+  s=action(s,'save','a',{indices:[0]});assert.equal(s.turn.points,150);
+  s=action(s,'save','a',{indices:[0]});assert.equal(s.turn.points,250);
+  assert.deepEqual(s.turn.dice,[2,3,4]);assert.equal(s.turn.remaining,3);
+  assert.throws(()=>action(s,'save','a',{indices:[0]}),/complete/);
+  s=action(s,'roll','a',{},[1,5,2]);
+  s=action(s,'save','a',{indices:[0]});assert.equal(s.turn.points,350);
+  s=action(s,'bank','a',{indices:[0]});assert.equal(s.players[0].score,400);
+  assert.equal(s.current,'b');
+});
+test('all dice can be saved over separate selections with no reuse and hot dice',()=>{
+  let s=start({entry:0,cumulative:true});
+  s=action(s,'roll','a',{},[1,1,1,5,5,5]);
+  for(let i=0;i<6;i++)s=action(s,'save','a',{indices:[0]});
+  assert.equal(s.turn.hot,true);assert.equal(s.turn.remaining,6);
+  assert.equal(s.turn.points,2500);assert.equal(canSelectDice(s),false);
+  assert.throws(()=>action(s,'save','a',{indices:[0]}),/complete/);
+});
+test('authoritative Farkle lock remains for full animation plus one second',()=>{
+  const s=start({entry:0});
+  const t=applyAction(s,{type:'roll',rev:s.rev},'a',{host:'a',members,now:1000,roll:()=>[2,2,3,3,4,6]});
+  assert.equal(t.current,'a');assert.equal(t.turn.stage,'farkled');
+  assert.equal(t.turn.resolveAt,1000+ROLL_ANIMATION_MS+1000);
+  assert.equal(FARKLE_DELAY_MS,ROLL_ANIMATION_MS+1000);
+  assert.throws(()=>applyAction(t,{type:'resolveFarkle',rev:t.rev},'a',{host:'a',now:t.turn.resolveAt-1}),/Wait/);
+  assert.throws(()=>applyAction(t,{type:'resolveFarkle',rev:t.rev},'b',{host:'a',now:t.turn.resolveAt}),/host/);
+  assert.throws(()=>action(t,'skip','a'),/Wait/);
+  assert.throws(()=>action(t,'bank','a'),/Wait/);
+  const next=applyAction(t,{type:'resolveFarkle',rev:t.rev},'a',{host:'a',now:t.turn.resolveAt});
+  assert.equal(next.current,'b');assert.equal(next.players[0].farkleStreak,1);
+});
+test('three consecutive Farkles have per-player custom penalty, reset streak, and allow negative score',()=>{
+  let s=start({entry:0,farklePenalty:500});
+  for(let i=1;i<=3;i++){
+    s=action(s,'roll','a',{},[2,2,3,3,4,6]);
+    assert.equal(s.lastRoll.penalty,i===3?500:0);
+    s=action(s,'resolveFarkle','a');
+    assert.equal(s.players[0].score,i===3?-500:0);
+    assert.equal(s.players[0].farkleStreak,i===3?0:i);
+    for(const id of ['b','c']){s=action(s,'roll',id,{},[1,2,3,4,6,6]);s=action(s,'bank',id,{indices:[0]});}
+    assert.equal(s.players[1].farkleStreak,0);
+  }
+  assert.equal(s.history.find(h=>h.kind==='Farkle'&&h.points<0).points,-500);
+  s=action(s,'roll','a',{},[2,2,3,3,4,6]);s=action(s,'resolveFarkle','a');
+  assert.equal(s.players[0].farkleStreak,1);
+  s=action(s,'skip','a');s=action(s,'skip','a');
+  s=action(s,'roll','a',{},[1,2,3,4,6,6]);s=action(s,'bank','a',{indices:[0]});
+  assert.equal(s.players[0].farkleStreak,0);
+  assert.equal(s.players[0].score,-400);
+});
+test('negative leaders can still win on host end; penalty disabled at zero',()=>{
+  let s=start({entry:0,farklePenalty:100});
+  s.players[0].score=-50;s.players[1].score=-100;s.players[2].score=-100;
+  s=action(s,'end','a');assert.deepEqual(s.winners,['a']);
+  s=start({farklePenalty:0});
+  s.players[0].farkleStreak=2;
+  s=action(s,'roll','a',{},[2,2,3,3,4,6]);s=action(s,'resolveFarkle','a');
+  assert.equal(s.players[0].score,0);
 });
